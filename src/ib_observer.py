@@ -13,7 +13,8 @@ from events import emit, timed
 
 # Códigos informativos de IB (estado de granjas de datos, etc.): no son errores operativos.
 IB_INFO_CODES = {1102, 2104, 2106, 2107, 2108, 2119, 2158, 10167}
-IB_WARNING_CODES = {1100, 1101, 1300, 2103, 2105, 2110}
+# 399: «la orden no se envía hasta la apertura», normal en cada MOO premercado.
+IB_WARNING_CODES = {399, 1100, 1101, 1300, 2103, 2105, 2110}
 
 
 def _symbol(contract: Any) -> str | None:

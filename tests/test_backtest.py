@@ -15,7 +15,8 @@ from backtest import SimIB, load_csv_market, run_backtest, synthetic_market
 
 # Si cambia, ha cambiado el comportamiento de la estrategia o del simulador: no actualizar sin explicar por qué.
 GOLDEN_SEED, GOLDEN_SYMBOLS, GOLDEN_DAYS = 42, 30, 800
-GOLDEN_FINGERPRINT = "c48b646a30aeb59a"
+# Filtro VIX desactivado temporalmente desde el 25/11 (VIX_PERCENTILE_MAX = 100); con el del AFL era c48b646a30aeb59a.
+GOLDEN_FINGERPRINT = "070a05ddff2a036e"
 
 
 @pytest.fixture(scope="module")
@@ -23,14 +24,19 @@ def golden_market():
     return synthetic_market(GOLDEN_SEED, GOLDEN_SYMBOLS, GOLDEN_DAYS)
 
 
-def test_golden_fingerprint(golden_market):
-    result = run_backtest(golden_market)
+@pytest.fixture(scope="module")
+def golden_result(golden_market):
+    return run_backtest(golden_market)  # cada ejecución tarda unos 4 s: se comparte entre los tests
+
+
+def test_golden_fingerprint(golden_result):
+    result = golden_result
     assert result.fingerprint == GOLDEN_FINGERPRINT
     assert result.trades, "el escenario de referencia debe generar operaciones"
 
 
-def test_same_input_same_output(golden_market):
-    first, second = run_backtest(golden_market), run_backtest(golden_market)
+def test_same_input_same_output(golden_market, golden_result):
+    first, second = golden_result, run_backtest(golden_market)
     assert first == second
 
 
@@ -42,11 +48,11 @@ def test_market_generation_is_deterministic():
     assert synthetic_market(1, 3, 50) == synthetic_market(1, 3, 50)
 
 
-def test_no_lookahead(golden_market):
+def test_no_lookahead(golden_market, golden_result):
     """Alterar el futuro no puede cambiar las operaciones ya cerradas antes de ese punto."""
     cutoff = 600
     truncated = {s: bars[:cutoff] for s, bars in golden_market.items()}
-    full, partial = run_backtest(golden_market), run_backtest(truncated)
+    full, partial = golden_result, run_backtest(truncated)
     assert partial.trades
     assert partial.trades == full.trades[: len(partial.trades)]
     assert partial.equity_curve == full.equity_curve[: len(partial.equity_curve)]
@@ -181,12 +187,12 @@ def test_history_never_includes_today():
     assert [b.close for b in bars] == [50, 50]
 
 
-def test_every_position_keeps_a_live_stop(golden_market):
-    assert run_backtest(golden_market).unprotected_position_days == 0
+def test_every_position_keeps_a_live_stop(golden_result):
+    assert golden_result.unprotected_position_days == 0
 
 
-def test_exits_are_accepted_and_used(golden_market):
-    result = run_backtest(golden_market)
+def test_exits_are_accepted_and_used(golden_result):
+    result = golden_result
     assert result.rejected_orders == 0
     assert {t.exit_reason for t in result.trades} == {"stop", "take_profit"}
 

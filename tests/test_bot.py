@@ -29,13 +29,33 @@ async def test_happy_path_runs_strategy_and_disconnects(monkeypatch):
     ib.disconnect.assert_called_once()
 
 
-async def test_connection_retries_are_bounded():
+async def test_connection_waits_until_the_deadline_and_gives_up(monkeypatch):
+    """Sin login en el Gateway: reintenta cada CONNECT_RETRY_S hasta CONNECT_WAIT_S, nunca después."""
+    clock = [0.0]
+    starts = []
+
+    async def refused(*_args, **_kwargs):
+        starts.append(clock[0])
+        raise ConnectionRefusedError()
+
+    async def sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(bot, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bot, "CONNECT_RETRY_S", 30.0)
+    monkeypatch.setattr(bot.asyncio, "sleep", sleep)
     ib = make_mock_ib()
-    ib.connectAsync.side_effect = ConnectionRefusedError()
+    ib.connectAsync.side_effect = refused
 
     assert await bot.run_session(ib) == (bot.EXIT_ERROR, "connection_failed")
-    assert ib.connectAsync.await_count == bot.CONNECT_ATTEMPTS
+    assert starts == [30.0 * i for i in range(int(bot.CONNECT_WAIT_S // 30) + 1)]
+    assert starts[-1] <= bot.CONNECT_WAIT_S
     ib.disconnect.assert_called_once()
+
+
+def test_connection_wait_fits_in_the_cron_timeout():
+    """El cron corta el bot a los 3000 s: tiene que quedar margen para la estrategia (unos 50 s) y el resumen."""
+    assert bot.CONNECT_WAIT_S + 4 + 120 < 3000
 
 
 async def test_connection_recovers_after_failures(monkeypatch):

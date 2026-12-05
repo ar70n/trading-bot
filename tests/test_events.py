@@ -90,6 +90,13 @@ def test_timed_records_failures_and_reraises(log_path):
     assert (line["event"], line["op"], line["ok"]) == ("latency", "op", False)
 
 
+def test_timed_success_only_counts_for_summary(log_path):
+    with timed("op"):
+        pass
+    assert read(log_path) == []
+    assert emit_daily_summary("ok", exit_code=0)["latency"]["op"]["n"] == 1
+
+
 def test_rotates_when_day_changes_across_process_restarts(tmp_path):
     """Caso real: el proceso vive minutos y arranca un día nuevo; debe rotar lo de ayer."""
     path = setup_logging(tmp_path)
@@ -153,6 +160,7 @@ async def test_observer_logs_order_lifecycle(log_path):
     ib.orderStatusEvent.emit(_trade())
     ib.execDetailsEvent.emit(_trade(), _fill())
     ib.errorEvent.emit(5, 201, "rechazada", None)
+    ib.errorEvent.emit(5, 399, "Warning: Your order will not be placed at the exchange until 09:30", None)
     ib.errorEvent.emit(-1, 2104, "granja ok", None)
     ib.disconnectedEvent.emit()
     await observed.reqPositionsAsync()
@@ -164,8 +172,8 @@ async def test_observer_logs_order_lifecycle(log_path):
     assert by_event["fill"]["exec_id"] == "e1" and by_event["fill"]["source"] == "live"
     assert "connection.disconnected" in by_event
     levels = {line["code"]: line["level"] for line in lines if line["event"] == "ib.error"}
-    assert levels == {201: "ERROR", 2104: "INFO"}
-    assert any(line.get("op") == "ib.reqPositionsAsync" for line in lines)
+    assert levels == {201: "ERROR", 399: "WARNING", 2104: "INFO"}  # 399 no cuenta en daily.summary.errors
+    assert "ib.reqPositionsAsync" in emit_daily_summary("ok", exit_code=0)["latency"]
     assert ib.placed[0][1] is order
 
 

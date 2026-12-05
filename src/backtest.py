@@ -32,6 +32,8 @@ import math
 import random
 import sys
 import tempfile
+from bisect import bisect_left
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -46,7 +48,6 @@ import strategy
 INITIAL_EQUITY = 10_000.0  # igual que InitialEquity en docs/strategy.txt
 TIMEZONE = "US/Eastern"
 DURATION_SESSIONS = {"Y": 252, "M": 21, "W": 5, "D": 1}
-VIX_CON_ID = 0
 
 
 @dataclass(frozen=True)
@@ -80,20 +81,13 @@ class BacktestResult:
             "final_equity": self.final_equity,
             "trades": len(self.trades),
             "win_rate": round(len(wins) / len(self.trades), 4) if self.trades else None,
-            "exit_reasons": _count(t.exit_reason for t in self.trades),
+            "exit_reasons": dict(sorted(Counter(t.exit_reason for t in self.trades).items())),
             "open_positions": self.open_positions,
             "unprotected_position_days": self.unprotected_position_days,
             "rejected_orders": self.rejected_orders,
             "max_drawdown_pct": self.max_drawdown_pct,
             "fingerprint": self.fingerprint,
         }
-
-
-def _count(items: Any) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for item in items:
-        counts[item] = counts.get(item, 0) + 1
-    return dict(sorted(counts.items()))
 
 
 def synthetic_market(seed: int, symbols: int, days: int) -> dict[str, list[BarData]]:
@@ -166,6 +160,7 @@ class SimIB:
         self.con_ids = {s: i + 1 for i, s in enumerate(self.symbols)}
         self.by_con_id = {i: s for s, i in self.con_ids.items()}
         self.by_date = {s: {b.date: b for b in bars} for s, bars in market.items()}
+        self.dates = {s: [b.date for b in bars] for s, bars in market.items()}  # ordenadas: las dos fuentes ordenan
         self.calendar = sorted(b.date for b in market["VIX"])
         self.today_index = 0
         self.cash = equity
@@ -188,7 +183,7 @@ class SimIB:
 
     def _history(self, symbol: str) -> list[BarData]:
         """Sin sesgo de anticipación: solo barras estrictamente anteriores a hoy."""
-        return [b for b in self.market[symbol] if b.date < self.today]
+        return self.market[symbol][: bisect_left(self.dates[symbol], self.today)]
 
     def managedAccounts(self) -> list[str]:  # noqa: N802
         return ["DSIM0001"]
@@ -211,7 +206,10 @@ class SimIB:
         return self._history(symbol)[-int(amount) * DURATION_SESSIONS[unit] :]
 
     async def accountSummaryAsync(self) -> list[Any]:  # noqa: N802
-        return [SimpleNamespace(tag="NetLiquidation", value=str(self.mark_to_market()))]
+        return self.accountValues()
+
+    def accountValues(self) -> list[Any]:  # noqa: N802
+        return [SimpleNamespace(tag="NetLiquidation", value=str(self.mark_to_market()), currency="USD")]
 
     async def reqOpenOrdersAsync(self) -> list[Any]:  # noqa: N802
         return await self.reqAllOpenOrdersAsync()
@@ -249,14 +247,11 @@ class SimIB:
     def openTrades(self) -> list[Any]:  # noqa: N802
         return [SimpleNamespace(order=record["order"]) for record in self.orders.values()]
 
-    def _close_of(self, con_id: int, fallback: float) -> float:
-        bars = self._history(self.by_con_id[con_id])
-        return bars[-1].close if bars else fallback
-
     def mark_to_market(self) -> float:
         value = self.cash
         for con_id, pos in self.positions.items():
-            value += pos["qty"] * self._close_of(con_id, pos["entry_price"])
+            bars = self._history(self.by_con_id[con_id])
+            value += pos["qty"] * (bars[-1].close if bars else pos["entry_price"])
         return round(value, 2)
 
     def _cancel_oca(self, group: str, keep: int) -> None:

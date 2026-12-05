@@ -33,8 +33,8 @@ def test_parameters_are_pinned():
     assert (strategy.MAX_POSITIONS, strategy.MARGIN_PCT, strategy.POSITION_SIZE_PCT_OF_EQUITY) == (10, 50, 20.0)
     assert (strategy.HH_LOOKBACK_DAYS, strategy.ATR_PERIOD, strategy.ATR_MULTIPLIER) == (63, 20, 2)
     assert (strategy.BREAKOUT_WINDOW_DAYS, strategy.HV_LOOKBACK_DAYS) == (10, 252)
-    assert (strategy.VIX_LOOKBACK_DAYS, strategy.VIX_PERCENTILE_MAX) == (100, 85)
-    assert len(strategy.load_universe()) == 503 and "BRK B" in strategy.load_universe()
+    assert (strategy.VIX_LOOKBACK_DAYS, strategy.VIX_PERCENTILE_MAX) == (100, 100)  # temporal desde el 25/11; AFL: 85
+    assert len(strategy.load_universe()) == 501 and "BRK B" in strategy.load_universe()
 
 
 def test_atr_on_flat_bars():
@@ -78,7 +78,8 @@ def test_new_breakout_recomputes_buy_level():
     assert strategy.entry_signal(_signal_bars(BREAKOUT, HOLD, second, hold, pullback)) is not None
 
 
-async def test_vix_filter_threshold(ib):
+async def test_vix_filter_threshold(ib, monkeypatch):
+    monkeypatch.setattr(strategy, "VIX_PERCENTILE_MAX", 85)  # el umbral del AFL, mientras dure la prueba sin filtro
     ib.reqHistoricalDataAsync.return_value = [bar(v, v, v, v) for v in range(1, 101)]
     assert await strategy.get_vix_percentile_ok(ib) is False  # el último es el máximo: percentil 100
 
@@ -107,12 +108,14 @@ async def test_entry_bracket_orders(ib):
     assert (parent.action, parent.orderType, parent.tif, parent.transmit) == ("BUY", "MKT", "OPG", False)
     assert parent.totalQuantity == 408  # 100.000 * 20% // 49
     assert (stop.action, stop.orderType, stop.totalQuantity, stop.auxPrice) == ("SELL", "STP", 408, 45.0)
-    assert (stop.parentId, stop.ocaGroup, stop.ocaType, stop.transmit) == (parent.orderId, "pos_1", 1, False)
+    group = f"pos_1_{parent.orderId}"  # único por entrada: al volver a entrar en un valor no se reutiliza el grupo
+    assert (stop.parentId, stop.ocaGroup, stop.ocaType, stop.transmit) == (parent.orderId, group, 1, False)
     assert (take_profit.action, take_profit.orderType, take_profit.totalQuantity) == ("SELL", "LMT", 408)
     assert (take_profit.lmtPrice, take_profit.tif, take_profit.parentId) == (52.0, "GTC", parent.orderId)
-    assert (take_profit.ocaGroup, take_profit.ocaType, take_profit.transmit) == ("pos_1", 1, True)
+    assert (take_profit.ocaGroup, take_profit.ocaType, take_profit.transmit) == (group, 1, True)
     position = strategy.load_positions()[0]
     assert (position["stop_order_id"], position["exit_order_id"]) == (stop.orderId, take_profit.orderId)
+    assert position["oca_group"] == group  # update_exit_order recrea el take profit en este mismo grupo
     assert position["entry_atr"] == 4.0
 
 

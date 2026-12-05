@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from time import monotonic
 from typing import Any
 
 from ib_async import IB
@@ -17,8 +18,10 @@ from strategy import run_once
 HOST = "127.0.0.1"
 PORT = 4002
 CLIENT_ID = 1005
-CONNECT_ATTEMPTS = 10
-CONNECT_RETRY_S = 10.0
+# El login del Gateway es manual: con el cron de las 10:00 se espera hasta las 10:45. Con el último intento
+# (4 s de timeout de connectAsync) y la estrategia, el bot termina antes del `timeout 3000` del cron.
+CONNECT_WAIT_S = 45 * 60
+CONNECT_RETRY_S = 30.0
 ACK_WAIT_S = 2.0  # margen para recibir los acuses de las órdenes antes de desconectar
 
 EXIT_OK = 0
@@ -27,20 +30,23 @@ EXIT_NOT_DEMO = 78  # EX_CONFIG: reintentar no lo arregla
 
 
 async def connect(ib: Any) -> bool:
-    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+    deadline = monotonic() + CONNECT_WAIT_S
+    attempt = 0
+    while True:
+        attempt += 1
         emit("connection.attempt", attempt=attempt, host=HOST, port=PORT, client_id=CLIENT_ID)
         try:
             with timed("ib.connect", attempt=attempt):
                 await ib.connectAsync(HOST, PORT, CLIENT_ID)
         except (OSError, TimeoutError) as exc:
             emit("connection.failed", level=logging.WARNING, attempt=attempt, error=repr(exc))
-            if attempt < CONNECT_ATTEMPTS:
-                await asyncio.sleep(CONNECT_RETRY_S)
+            if monotonic() + CONNECT_RETRY_S > deadline:
+                emit("connection.gave_up", level=logging.ERROR, attempts=attempt)
+                return False
+            await asyncio.sleep(CONNECT_RETRY_S)
         else:
             emit("connection.connected", attempt=attempt, server_version=ib.client.serverVersion())
             return True
-    emit("connection.gave_up", level=logging.ERROR, attempts=CONNECT_ATTEMPTS)
-    return False
 
 
 async def run_session(ib: Any) -> tuple[int, str]:

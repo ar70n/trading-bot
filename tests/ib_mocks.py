@@ -43,7 +43,8 @@ def make_mock_ib(accounts: Sequence[str] = (DEMO_ACCOUNT,), equity: float = 100_
     ib.openTrades.return_value = []
     ib.positions.return_value = []
     ib.qualifyContractsAsync.side_effect = lambda *contracts: list(contracts)
-    ib.accountSummaryAsync.return_value = [SimpleNamespace(tag="NetLiquidation", value=str(equity))]
+    ib.accountSummaryAsync.return_value = [SimpleNamespace(tag="NetLiquidation", value=str(equity), currency="USD")]
+    ib.accountValues.return_value = ib.accountSummaryAsync.return_value
     ib.reqPositionsAsync.return_value = []
     ib.reqOpenOrdersAsync.return_value = []
     ib.reqAllOpenOrdersAsync.return_value = []

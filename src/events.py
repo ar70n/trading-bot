@@ -125,30 +125,18 @@ def emit(event: str, /, level: int = logging.INFO, exc_info: bool = False, **fie
 
 @contextmanager
 def timed(op: str, /, **fields: Any) -> Iterator[None]:
-    """Emite un evento `latency` con la duración y el resultado de la operación."""
+    """Mide la operación para el agregado de `daily.summary`. Solo emite un evento `latency` si falla: una línea por
+    petición eran el 96 % del log (más de 500 al día, una por valor del cribado)."""
     start = time.perf_counter()
-    ok = True
+    ok = False
     try:
         yield
-    except BaseException:
-        ok = False
-        raise
+        ok = True
     finally:
         ms = round((time.perf_counter() - start) * 1000, 1)
         _stats.latencies[op].append(ms)
-        emit("latency", op=op, ms=ms, ok=ok, **fields)
-
-
-def _latency_summary() -> dict[str, dict[str, float]]:
-    return {
-        op: {
-            "n": len(samples),
-            "p50_ms": statistics.median(samples),
-            "max_ms": max(samples),
-            "total_ms": round(sum(samples), 1),
-        }
-        for op, samples in sorted(_stats.latencies.items())
-    }
+        if not ok:
+            emit("latency", level=logging.WARNING, op=op, ms=ms, ok=ok, **fields)
 
 
 def emit_daily_summary(status: str, **fields: Any) -> dict[str, Any]:
@@ -163,7 +151,10 @@ def emit_daily_summary(status: str, **fields: Any) -> dict[str, Any]:
         "errors": len(_stats.errors),
         "error_samples": _stats.errors[:20],
         "event_counts": counts,
-        "latency": _latency_summary(),
+        "latency": {
+            op: {"n": len(ms), "p50_ms": statistics.median(ms), "max_ms": max(ms), "total_ms": round(sum(ms), 1)}
+            for op, ms in sorted(_stats.latencies.items())
+        },
         **fields,
     }
     emit("daily.summary", **summary)

@@ -1,36 +1,14 @@
-"""
-strategy.py
+"""Estrategia "Systematic market structure trading strategy" (Critical Trading), del AFL de `docs/strategy.txt`.
 
-Implementación de la estrategia "Systematic market structure trading
-strategy" (Critical Trading — https://youtu.be/QKCDt2QnmeM,
-https://youtu.be/rKGXIopVeQ0 — Critical-Trading.com), adaptada de AFL
-(AmiBroker) a un job diario sobre ib_async.
+Se ejecuta una vez al día antes de la apertura (cron a las 10:00 de Madrid), con barras hasta el cierre de ayer:
 
-DISEÑO: este job está pensado para ejecutarse UNA VEZ AL DÍA, POR LA
-MAÑANA, ANTES DE LA APERTURA del mercado (p. ej. 8:00 hora del exchange,
-vía cron). Con los datos hasta el cierre de ayer:
+- Entrada: Market-on-Open (tif='OPG'), que se ejecuta en la apertura de hoy con el bot ya desconectado.
+- Stop: hijo GTC de la MOO, a `close - SLatentry` (2 × ATR(20) de la víspera, una distancia fija; el cierre aproxima
+  la apertura).
+- Salida: el AFL vende al cierre si `C > Ref(HHV(C,2),-1)`; aquí es un take profit GTC en ese umbral que se
+  modifica cada mañana (decisión del usuario del 6/11/2026: la LOC no se podía combinar con el stop en IB).
 
-  - Las señales de entrada se mandan como orden Market-on-Open (tif='OPG'):
-    ejecutan en la apertura de HOY, sin que el bot esté despierto en ese
-    instante.
-  - El stop-loss se manda como orden hija del MOO en el mismo envío
-    (bracket), usando como precio de referencia el cierre del día en que
-    se disparó la señal (proxy razonable del precio de apertura de hoy,
-    ya que el ATR es una distancia fija, no algo anclado al precio exacto
-    de fill).
-  - La regla de salida (Sell = C > Ref(HHV(C,2),-1)) se aproxima con un
-    take profit: una orden límite de venta GTC al umbral (máximo de los 2
-    cierres más recientes ya conocidos), cuyo precio se modifica cada mañana.
-    Decisión del usuario del 6/11/2026: el AFL vende al cierre si el cierre
-    supera el umbral; el take profit vende en cuanto el precio lo toca. La
-    LOC equivalente no se podía combinar con el stop en un grupo OCA en IB.
-
-Con este horario (mañana, no tras el cierre) tanto la entrada como la
-salida se ejecutan el mismo día que la señal lo indica, aceptando el pequeño
-margen de error frente al gap de apertura real.
-
-El stop-loss y el take profit comparten grupo OCA (One-Cancels-All): si
-salta uno se cancela automáticamente el otro.
+Stop y take profit comparten un grupo OCA: si salta uno, IB cancela el otro.
 """
 
 import asyncio
@@ -70,7 +48,9 @@ HISTORY_DURATION = "2 Y"  # cubre HV (252 + 1 cierres) y el arranque del ATR de 
 SCAN_CONCURRENCY = 20     # peticiones de histórico simultáneas; IB admite hasta 50
 
 VIX_LOOKBACK_DAYS = 100
-VIX_PERCENTILE_MAX = 85
+# TEMPORAL, decisión del usuario del 25/11/2026: con 100 el filtro deja entrar siempre, para probar en demo ciclos
+# completos de compra y venta. El AFL usa 85: se vuelve a 85 revirtiendo el commit que introdujo esta línea.
+VIX_PERCENTILE_MAX = 100
 
 
 # ---------------------------------------------------------------------------
@@ -230,12 +210,29 @@ async def get_vix_percentile_ok(ib: IB):
 
 
 async def get_equity(ib: IB):
+    """NetLiquidation en dólares: se opera en USD aunque la divisa base de la cuenta sea otra (la demo está en EUR).
+    Sin tipo de cambio devuelve 0, y entonces no se abre ninguna posición: mejor eso que un tamaño equivocado."""
     summary = await ib.accountSummaryAsync()
     for val in summary:
         if val.tag == "NetLiquidation":
-            return float(val.value)
+            if val.currency == "USD":
+                return float(val.value)
+            # ExchangeRate de USD: unidades de la divisa base por cada dólar.
+            rate = next((float(v.value) for v in ib.accountValues() if v.tag == "ExchangeRate" and v.currency == "USD"),
+                        0.0)
+            if rate > 0:
+                return float(val.value) / rate
+            emit("strategy.entry_error", level=logging.ERROR, reason="sin tipo de cambio USD", currency=val.currency)
+            return 0.0
     logger.warning("No se encontró 'NetLiquidation' en accountSummary")
     return 0.0
+
+
+def cached_equity(ib: IB):
+    """NetLiquidation de la caché de la conexión, sin pedir nada a IB: solo para el log. IB no devuelve los fills de
+    días anteriores, así que comparada con la de un día anterior dice si una compra llegó a ejecutarse. Va en la divisa
+    base de la cuenta (EUR en la demo), no en dólares como el `equity` de `order.bracket`."""
+    return next((f"{v.value} {v.currency}" for v in ib.accountValues() if v.tag == "NetLiquidation"), None)
 
 
 # ---------------------------------------------------------------------------
@@ -288,13 +285,13 @@ async def submit_entry_bracket(ib: IB, contract, entry: dict, stop_distance: flo
         logger.warning("%s: notional insuficiente para abrir posición", entry["symbol"])
         return
 
-    oca_group = f"pos_{entry['con_id']}"
     stop_price = round(reference_price - stop_distance, 2)
 
     parent = MarketOrder("BUY", quantity)
     parent.tif = "OPG"
     parent.orderId = ib.client.getReqId()
     parent.transmit = False
+    oca_group = f"pos_{entry['con_id']}_{parent.orderId}"  # único: IB no admite reutilizar uno terminado al reentrar
 
     stop = StopOrder("SELL", quantity, stop_price)
     stop.orderId = ib.client.getReqId()
@@ -426,6 +423,8 @@ async def sync_positions(ib: IB):
     ejecutarse, o ya cerró por stop/take profit), se limpia. Si sigue abierta,
     se actualiza su take profit con el umbral de hoy."""
     tracked = load_positions()
+    # Cada día, para ver en el log lo que se ejecutó con el bot desconectado: IB no devuelve fills de días anteriores.
+    logger.info("Equity (NetLiquidation en caché): %s", cached_equity(ib))
     # Sin una lista fresca de órdenes no se decide nada: cancelar o reponer a ciegas podría dejar sin stop o duplicarlo.
     try:
         await asyncio.wait_for(ib.reqOpenOrdersAsync(), OPEN_ORDERS_TIMEOUT_S)
@@ -464,7 +463,7 @@ async def sync_positions(ib: IB):
                 emit("position.orphan_cancelled", level=logging.WARNING, symbol=pos["symbol"],
                      order_id=orphan.orderId, order_type=orphan.orderType)
             logger.info("%s: sin posición abierta en IB; se limpia el tracking", pos["symbol"])
-            emit("position.untracked", symbol=pos["symbol"], reason="no_position_in_ib")
+            emit("position.untracked", symbol=pos["symbol"], reason="no_position_in_ib", equity=cached_equity(ib))
             remove_position(pos["con_id"])
             continue
 
