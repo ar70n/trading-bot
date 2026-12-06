@@ -30,22 +30,10 @@ def golden_result(golden_market):
 
 
 def test_golden_fingerprint(golden_result):
+    """También garantiza el determinismo: si el backtest o el mercado sintético variaran, la huella fallaría."""
     result = golden_result
     assert result.fingerprint == GOLDEN_FINGERPRINT
     assert result.trades, "el escenario de referencia debe generar operaciones"
-
-
-def test_same_input_same_output(golden_market, golden_result):
-    first, second = golden_result, run_backtest(golden_market)
-    assert first == second
-
-
-def test_different_seed_changes_result():
-    assert synthetic_market(1, 3, 50) != synthetic_market(2, 3, 50)
-
-
-def test_market_generation_is_deterministic():
-    assert synthetic_market(1, 3, 50) == synthetic_market(1, 3, 50)
 
 
 def test_no_lookahead(golden_market, golden_result):

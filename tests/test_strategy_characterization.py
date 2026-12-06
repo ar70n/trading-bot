@@ -1,6 +1,6 @@
 """Fija el comportamiento ACTUAL de la estrategia. Si uno de estos tests cambia, ha cambiado la estrategia:
-eso requiere argumentación y confirmación explícita del usuario. Fijar no significa aprobar:
-los tests `test_known_issue_*` documentan defectos conocidos pendientes de decisión.
+eso requiere argumentación y confirmación explícita del usuario. Fijar no significa aprobar: también fija los
+defectos conocidos (take profit en vez de venta al cierre, cortos, reposición del stop).
 """
 
 import asyncio

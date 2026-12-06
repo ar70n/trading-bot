@@ -13,7 +13,7 @@ Every trading day, before the US open, the bot evaluates the AFL rules on the da
 
 ```mermaid
 flowchart TD
-    U[S&P 500 universe<br/>503 stocks, daily bars] --> B{"Breakout in the last 10 sessions?<br/>H &gt; highest high of the previous 63"}
+    U[S&P 500 universe<br/>501 stocks, daily bars] --> B{"Breakout in the last 10 sessions?<br/>H &gt; highest high of the previous 63"}
     B -- yes --> L["Buy level = breakout low − 2·ATR(20)<br/>reset on every new breakout"]
     L --> T{"Yesterday: low below the buy level<br/>and close below open?"}
     T -- yes --> V{"VIX 100-session<br/>percentile ≤ 85?"}
@@ -36,7 +36,7 @@ flowchart TD
 
 ### Exit: take profit instead of the close
 
-The AFL sells at the close when the close beats the highest of the two previous closes. On IB, a limit-on-close order cannot share a one-cancels-all group with the stop, so the bot uses a classic bracket: entry, stop and take profit, where filling one exit cancels the other. The take profit sells as soon as the price touches the level during the session, at that level, rather than waiting for the close. On six years of real data for 80 S&P 500 stocks both exits produced a similar number of trades and results, with the take profit holding positions for less time.
+The AFL sells at the close when the close beats the highest of the two previous closes. On IB, a limit-on-close order cannot share a one-cancels-all group with the stop, so the bot uses a classic bracket: entry, stop and take profit, where filling one exit cancels the other. The take profit sells as soon as the price touches the level during the session, at that level, rather than waiting for the close. It holds positions for less time but caps the winners: on 2000–2020 data for the current constituents, it roughly halved the average gain per trade compared with selling at the close (+0.08 % against +0.15 %, before commissions). Returning to the AFL exit is under consideration.
 
 ## How it runs
 
@@ -45,7 +45,7 @@ sequenceDiagram
     participant Host
     participant Bot as src/bot.py
     participant IB as IB Gateway (paper)
-    Host->>Bot: wakes up and starts the daily run
+    Host->>Bot: cron starts the daily run
     Bot->>IB: connect and check the demo allowlist
     Bot->>IB: sync positions, stops and take profits
     Bot->>IB: VIX percentile and daily bars for the universe
