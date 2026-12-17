@@ -30,13 +30,13 @@ flowchart TD
 | Entry window | `BarsSince(H_breakout) < 10` | 10 sessions from the latest breakout |
 | Buy level | `Low − 2 × ATR(20)` on the breakout bar, cancelled once touched | Same loop, recomputed on every breakout |
 | Buy | `L < Ref(Limit_buy, -1) && C < O && VIX filter` | Market-on-open order the next morning |
-| Stop | `Ref(ATRvar, -1)` points below entry | Good-till-cancelled stop, child of the entry order |
-| Exit | `C > Ref(HHV(C, 2), -1)`, sold at the close | Good-till-cancelled limit sell at that level, repriced every morning: it fills as soon as the price touches it (see below) |
+| Stop | `Ref(ATRvar, -1)` (2 × ATR) below entry | 3 × ATR below the signal close, by the user's choice in December 2026: in the backtest a tighter stop sold too many trades at the bottom. Good-till-cancelled, child of the entry order |
+| Exit | `C > Ref(HHV(C, 2), -1)`, sold at the close | Good-till-cancelled limit sell at that level, recreated every morning and activated only at 15:59 New York time (see below) |
 | Ranking | `PositionScore = 1 / HV(252)` | Lowest annualised volatility first |
 
-### Exit: take profit instead of the close
+### Exit: a limit sell activated in the last minute
 
-The AFL sells at the close when the close beats the highest of the two previous closes. On IB, a limit-on-close order cannot share a one-cancels-all group with the stop, so the bot uses a classic bracket: entry, stop and take profit, where filling one exit cancels the other. The take profit sells as soon as the price touches the level during the session, at that level, rather than waiting for the close. It holds positions for less time but caps the winners: on 2000–2020 data for the current constituents, it roughly halved the average gain per trade compared with selling at the close (+0.08 % against +0.15 %, before commissions). Returning to the AFL exit is under consideration.
+The AFL sells at the close when the close beats the highest of the two previous closes. On IB, a limit-on-close order cannot share a one-cancels-all group with the stop, so the bot uses a classic bracket: entry, stop and a limit sell, where filling one exit cancels the other. The limit sell carries a time condition that activates it at 15:59 New York time, so it sells only if the price beats the level in the last minute of the session. A condition that has already fired cannot be re-armed by modifying the order, and cancelling one member of the group cancels the other, so every morning, before the open, the bot cancels both exits and places a new stop at the same level and a new limit sell for the day in a fresh group. Until December 2026 it was active all session and sold as soon as the price touched the level, which roughly halved the average gain per trade in the backtest.
 
 ## How it runs
 
@@ -66,11 +66,13 @@ sequenceDiagram
 
 ## Backtest
 
-The backtester does not reimplement the strategy: it drives the same `strategy.run_once` against a simulated broker that fills market-on-open, stop and take profit orders, with no look-ahead.
+The backtester does not reimplement the strategy: it drives the same `strategy.run_once` against a simulated broker that fills market-on-open, stop and take profit orders, with no look-ahead. Optional costs follow IB's fixed pricing (per share, with a minimum per order) plus slippage on market fills. A membership file (`symbol,start,end`) limits the universe to the index members on each date, and a position whose data ends is closed at its last close; together with prices for delisted stocks, this removes survivorship bias.
 
 ```bash
 venv/bin/python src/backtest.py --synthetic --seed 42             # reproducible synthetic market
 venv/bin/python src/backtest.py --csv-dir data/ --out run.json     # one SYMBOL.csv per stock plus VIX.csv
+venv/bin/python src/backtest.py --csv-dir data/ --commission-per-share 0.005 --commission-min 1 --slippage-bps 5 \
+    --membership membership.csv
 ```
 
 CSV files need the columns `date,open,high,low,close,volume` with ISO dates. Synthetic data validates the mechanics, not returns.

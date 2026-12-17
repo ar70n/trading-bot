@@ -5,19 +5,26 @@ No hay una segunda implementación de la estrategia, así que el backtest no pue
 Uso:
     venv/bin/python src/backtest.py --synthetic --seed 42 --symbols 30 --days 800
     venv/bin/python src/backtest.py --csv-dir datos/ --out backtest_out/run.json
+    venv/bin/python src/backtest.py --csv-dir datos/ --commission-per-share 0.005 --commission-min 1 --slippage-bps 5
 
 CSV: un archivo por símbolo (SIMBOLO.csv) más VIX.csv, con columnas date,open,high,low,close,volume y fecha ISO.
 
 Modelo de ejecución (mismo horario que producción: run_once corre antes de la apertura con barras hasta ayer):
 - MOO (tif OPG): se ejecuta a la apertura; activa sus órdenes hijas.
 - STP: se dispara si low <= stop; con gap a la baja se ejecuta a la apertura.
-- LMT de venta (take profit): se ejecuta si high >= límite, al límite o a la apertura si abre por encima. Si el mismo
-  día se tocan el stop y el límite, se ejecuta el stop: el orden real dentro de la barra no se conoce.
+- LMT de venta (take profit) con TimeCondition, la del bot: solo se activa en el último minuto, así que se ejecuta
+  al cierre si close >= límite. Sin condición, si high >= límite, al límite o a la apertura si abre por encima. Si el
+  mismo día se tocan el stop y el límite, se ejecuta el stop: el orden real dentro de la barra no se conoce.
 - OCA: al ejecutarse una, se cancelan las demás del grupo.
-- tif DAY o vacío: la orden expira al cierre, igual que en IB. No se simulan comisiones ni deslizamiento.
+- tif DAY o vacío: la orden expira al cierre, igual que en IB.
+- Costes (por defecto 0): comisión por orden como la tarifa fija de IB (por acción, con mínimo y tope del 1 % del
+  importe) y deslizamiento en puntos básicos en contra en las ejecuciones a mercado (MOO y stop). El take profit es un
+  límite: se ejecuta a su precio, sin deslizamiento.
+- Fin de datos: una posición en un valor cuyo histórico termina (deslistado, absorbido) se cierra al último cierre.
 
-El universo del cribado son todos los símbolos del mercado simulado. Limitación: los datos sintéticos no predicen
-rentabilidad real. Sirve para regresión y para validar mecánica, no para estimar retornos.
+Universo: todos los símbolos del mercado, o con --membership (CSV symbol,start,end; end vacío = sigue) solo los que
+pertenecen al índice ese día, para evitar el sesgo de supervivencia si los CSV incluyen los valores que salieron.
+Limitación: los datos sintéticos no predicen rentabilidad real. Sirven para regresión y para validar mecánica.
 """
 
 from __future__ import annotations
@@ -62,6 +69,27 @@ class Trade:
     pnl: float
 
 
+@dataclass(frozen=True)
+class Costs:
+    commission_per_share: float = 0.0
+    commission_min: float = 0.0
+    commission_max_pct: float = 1.0
+    slippage_bps: float = 0.0
+
+    def commission(self, qty: int, price: float) -> float:
+        if not self.commission_per_share and not self.commission_min:
+            return 0.0
+        fee = max(self.commission_min, self.commission_per_share * qty)
+        return round(min(fee, qty * price * self.commission_max_pct / 100), 4)
+
+    def slip(self, price: float, side: int) -> float:
+        """side +1 compra (paga más), -1 venta (cobra menos)."""
+        return price * (1 + side * self.slippage_bps / 10_000) if self.slippage_bps else price
+
+
+Membership = dict[str, list[tuple[date, date | None]]]
+
+
 @dataclass
 class BacktestResult:
     initial_equity: float
@@ -73,6 +101,37 @@ class BacktestResult:
     rejected_orders: int
     max_drawdown_pct: float
     fingerprint: str = field(default="")
+    commissions: float = 0.0
+    dates: list[str] = field(default_factory=list)
+    equity_close: list[float] = field(default_factory=list)  # valorada al cierre del día, para las métricas
+    invested: list[float] = field(default_factory=list)  # importe en posiciones al cierre
+
+    def metrics(self) -> dict[str, Any]:
+        """Métricas de cartera sobre la curva valorada al cierre de cada día."""
+        if not self.equity_close:
+            return {}
+        start, end = self.initial_equity, self.equity_close[-1]
+        years = len(self.equity_close) / 252
+        yearly: dict[str, float] = {}
+        previous = start
+        for index, day in enumerate(self.dates):
+            last_of_year = index + 1 == len(self.dates) or self.dates[index + 1][:4] != day[:4]
+            if last_of_year:
+                yearly[day[:4]] = round((self.equity_close[index] / previous - 1) * 100, 2)
+                previous = self.equity_close[index]
+        gains = sum(t.pnl for t in self.trades if t.pnl > 0)
+        losses = -sum(t.pnl for t in self.trades if t.pnl < 0)
+        returns = [(t.exit_price / t.entry_price - 1) * 100 for t in self.trades]
+        exposure = [v / e for v, e in zip(self.invested, self.equity_close, strict=True) if e > 0]
+        return {
+            "cagr_pct": round(((end / start) ** (1 / years) - 1) * 100, 2) if end > 0 and years > 0 else None,
+            "yearly_pct": yearly,
+            "profit_factor": round(gains / losses, 3) if losses else None,
+            "avg_trade_pct": round(sum(returns) / len(returns), 3) if returns else None,
+            "days_invested_pct": round(100 * sum(1 for v in self.invested if v > 0) / len(self.invested), 1),
+            "avg_exposure_pct": round(100 * sum(exposure) / len(exposure), 1) if exposure else None,
+            "commissions": round(self.commissions, 2),
+        }
 
     def summary(self) -> dict[str, Any]:
         wins = [t for t in self.trades if t.pnl > 0]
@@ -87,6 +146,7 @@ class BacktestResult:
             "rejected_orders": self.rejected_orders,
             "max_drawdown_pct": self.max_drawdown_pct,
             "fingerprint": self.fingerprint,
+            **self.metrics(),
         }
 
 
@@ -154,8 +214,17 @@ def load_csv_market(directory: Path) -> dict[str, list[BarData]]:
 class SimIB:
     """Implementa solo la parte de la API de IB que usa strategy.py. Es un simulador: no abre red."""
 
-    def __init__(self, market: dict[str, list[BarData]], equity: float = INITIAL_EQUITY) -> None:
+    def __init__(
+        self,
+        market: dict[str, list[BarData]],
+        equity: float = INITIAL_EQUITY,
+        costs: Costs | None = None,
+        membership: Membership | None = None,
+    ) -> None:
         self.market = market
+        self.costs = costs or Costs()
+        self.membership = membership
+        self.commissions = 0.0
         self.symbols = sorted(s for s in market if s != "VIX")
         self.con_ids = {s: i + 1 for i, s in enumerate(self.symbols)}
         self.by_con_id = {i: s for s, i in self.con_ids.items()}
@@ -184,6 +253,19 @@ class SimIB:
     def _history(self, symbol: str) -> list[BarData]:
         """Sin sesgo de anticipación: solo barras estrictamente anteriores a hoy."""
         return self.market[symbol][: bisect_left(self.dates[symbol], self.today)]
+
+    def universe(self) -> list[str]:
+        if self.membership is None:
+            return self.symbols
+        today = self.today
+        members = [
+            s
+            for s in self.symbols
+            if any(start <= today and (end is None or today <= end) for start, end in self.membership.get(s, ()))
+        ]
+        if not members:  # run_once leería el universo real con una lista vacía
+            raise ValueError(f"Ningún símbolo con datos pertenece al índice el {today}")
+        return members
 
     def managedAccounts(self) -> list[str]:  # noqa: N802
         return ["DSIM0001"]
@@ -230,28 +312,44 @@ class SimIB:
             for con_id, pos in sorted(self.positions.items())
         ]
 
-    def placeOrder(self, contract: Any, order: Any) -> None:  # noqa: N802
+    def placeOrder(self, contract: Any, order: Any) -> Any:  # noqa: N802
+        """Devuelve el trade, como IB, con su estado: la estrategia comprueba a los 5 s que el stop sigue vivo."""
         if order.orderId in self.seen_ids and order.orderId not in self.orders:
             self.rejected_orders += 1  # IB: error 103 "Duplicate order id", comprobado en demo
-            return
+            return SimpleNamespace(order=order, orderStatus=SimpleNamespace(status="Cancelled"))
         self.seen_ids.add(order.orderId)
         live = self.orders.get(order.orderId)
         if live is not None:  # modificación: una hija ya activada sigue activa, como en IB
-            live["order"] = order
-            return
-        self.orders[order.orderId] = {"con_id": contract.conId, "order": order, "active": order.parentId == 0}
+            live["order"] = live["trade"].order = order
+            return live["trade"]
+        trade = SimpleNamespace(order=order, orderStatus=SimpleNamespace(status="Submitted"))
+        self.orders[order.orderId] = {
+            "con_id": contract.conId, "order": order, "active": order.parentId == 0, "trade": trade,
+        }
+        return trade
 
     def cancelOrder(self, order: Any) -> None:  # noqa: N802
-        self.orders.pop(order.orderId, None)
+        record = self.orders.pop(order.orderId, None)
+        if record is not None:
+            record["trade"].orderStatus.status = "Cancelled"
 
     def openTrades(self) -> list[Any]:  # noqa: N802
-        return [SimpleNamespace(order=record["order"]) for record in self.orders.values()]
+        return [record["trade"] for record in self.orders.values()]
 
     def mark_to_market(self) -> float:
         value = self.cash
         for con_id, pos in self.positions.items():
             bars = self._history(self.by_con_id[con_id])
             value += pos["qty"] * (bars[-1].close if bars else pos["entry_price"])
+        return round(value, 2)
+
+    def invested_at_close(self) -> float:
+        """Importe en posiciones valorado al cierre de hoy (o al último cierre conocido)."""
+        value = 0.0
+        for con_id, pos in self.positions.items():
+            bar = self._today_bar(con_id)
+            bars = self._history(self.by_con_id[con_id])
+            value += pos["qty"] * (bar.close if bar else bars[-1].close if bars else pos["entry_price"])
         return round(value, 2)
 
     def _cancel_oca(self, group: str, keep: int) -> None:
@@ -261,7 +359,9 @@ class SimIB:
 
     def _exit(self, con_id: int, price: float, reason: str) -> None:
         pos = self.positions.pop(con_id)
-        self.cash += pos["qty"] * price
+        commission = self.costs.commission(pos["qty"], price)
+        self.commissions += commission
+        self.cash += pos["qty"] * price - commission
         self.trades.append(
             Trade(
                 symbol=self.by_con_id[con_id],
@@ -271,9 +371,13 @@ class SimIB:
                 exit_date=self.today.isoformat(),
                 exit_price=round(price, 4),
                 exit_reason=reason,
-                pnl=round(pos["qty"] * (price - pos["entry_price"]), 2),
+                pnl=round(pos["qty"] * (price - pos["entry_price"]) - pos["commission"] - commission, 2),
             )
         )
+
+    def _data_ended(self, con_id: int) -> bool:
+        dates = self.dates[self.by_con_id[con_id]]
+        return not dates or dates[-1] < self.today
 
     def _today_bar(self, con_id: int) -> BarData | None:
         return self.by_date[self.by_con_id[con_id]].get(self.today)
@@ -304,24 +408,41 @@ class SimIB:
                 for child_id in [i for i, o in self.orders.items() if o["order"].parentId == order_id]:
                     del self.orders[child_id]
                 continue
-            self.cash -= order.totalQuantity * bar.open
+            qty = int(order.totalQuantity)
+            price = self.costs.slip(bar.open, +1)
+            commission = self.costs.commission(qty, price)
+            self.commissions += commission
+            self.cash -= qty * price + commission
             self.positions[record["con_id"]] = {
-                "qty": int(order.totalQuantity),
-                "entry_price": bar.open,
+                "qty": qty,
+                "entry_price": price,
                 "entry_date": self.today.isoformat(),
+                "commission": commission,
             }
             for child in self.orders.values():
                 if child["order"].parentId == order_id:
                     child["active"] = True
 
+        for con_id in [c for c in self.positions if self._data_ended(c)]:
+            self._exit(con_id, self.market[self.by_con_id[con_id]][-1].close, "fin_de_datos")
+            for order_id in [i for i, o in self.orders.items() if o["con_id"] == con_id]:
+                del self.orders[order_id]
+
         protected = {r["con_id"] for r in self.orders.values() if r["active"] and r["order"].orderType == "STP"}
         self.unprotected_days += sum(1 for con_id in self.positions if con_id not in protected)
 
-        self._fill_exits("STP", "stop", lambda o, b: min(o.auxPrice, b.open) if b.low <= o.auxPrice else None)
-        self._fill_exits("LMT", "take_profit", lambda o, b: max(o.lmtPrice, b.open) if b.high >= o.lmtPrice else None)
+        slip = self.costs.slip
+        self._fill_exits("STP", "stop", lambda o, b: slip(min(o.auxPrice, b.open), -1) if b.low <= o.auxPrice else None)
+        self._fill_exits("LMT", "take_profit", _take_profit_fill)
 
         # tif vacío o DAY: expira al cierre, como en IB.
         self.orders = {i: r for i, r in self.orders.items() if r["order"].tif not in ("", "DAY")}
+
+
+def _take_profit_fill(order: Any, bar: BarData) -> float | None:
+    if order.conditions:  # activado en el último minuto: vende al cierre si lo supera
+        return bar.close if bar.close >= order.lmtPrice else None
+    return max(order.lmtPrice, bar.open) if bar.high >= order.lmtPrice else None
 
 
 def _fingerprint(trades: list[Trade], curve: list[float]) -> str:
@@ -337,14 +458,22 @@ def _max_drawdown(curve: list[float]) -> float:
     return round(worst * 100, 2)
 
 
-async def _run(market: dict[str, list[BarData]], warmup: int, equity: float) -> BacktestResult:
-    sim: Any = SimIB(market, equity)
-    curve = []
+async def _run(
+    market: dict[str, list[BarData]], warmup: int, equity: float, costs: Costs | None, membership: Membership | None
+) -> BacktestResult:
+    sim: Any = SimIB(market, equity, costs, membership)
+    curve: list[float] = []
+    dates: list[str] = []
+    equity_close: list[float] = []
+    invested: list[float] = []
     for index in range(warmup, len(sim.calendar)):
         sim.today_index = index
-        await strategy.run_once(sim, universe=sim.symbols)
+        await strategy.run_once(sim, universe=sim.universe())
         sim.simulate_session()
-        curve.append(sim.mark_to_market())
+        curve.append(sim.mark_to_market())  # con el cierre de ayer: es la que fija la huella
+        dates.append(sim.today.isoformat())
+        invested.append(sim.invested_at_close())
+        equity_close.append(round(sim.cash + invested[-1], 2))
     return BacktestResult(
         initial_equity=equity,
         final_equity=curve[-1] if curve else equity,
@@ -353,25 +482,46 @@ async def _run(market: dict[str, list[BarData]], warmup: int, equity: float) -> 
         open_positions=len(sim.positions),
         unprotected_position_days=sim.unprotected_days,
         rejected_orders=sim.rejected_orders,
-        max_drawdown_pct=_max_drawdown(curve),
+        max_drawdown_pct=_max_drawdown(equity_close),
         fingerprint=_fingerprint(sim.trades, curve),
+        commissions=sim.commissions,
+        dates=dates,
+        equity_close=equity_close,
+        invested=invested,
     )
 
 
 def run_backtest(
-    market: dict[str, list[BarData]], warmup: int = 260, equity: float = INITIAL_EQUITY
+    market: dict[str, list[BarData]],
+    warmup: int = 260,
+    equity: float = INITIAL_EQUITY,
+    costs: Costs | None = None,
+    membership: Membership | None = None,
 ) -> BacktestResult:
     """Usa siempre una base de datos temporal: nunca lee ni escribe trading_state.db."""
-    original_db = strategy.DB_PATH
+    original_db, original_delay = strategy.DB_PATH, strategy.STOP_CHECK_DELAY_S
     previous_disable = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
         with tempfile.TemporaryDirectory(prefix="backtest-") as tmp:
             strategy.DB_PATH = str(Path(tmp) / "state.db")
-            return asyncio.run(_run(market, warmup, equity))
+            strategy.STOP_CHECK_DELAY_S = 0  # el broker simulado responde al instante
+            return asyncio.run(_run(market, warmup, equity, costs, membership))
     finally:
-        strategy.DB_PATH = original_db
+        strategy.DB_PATH, strategy.STOP_CHECK_DELAY_S = original_db, original_delay
         logging.disable(previous_disable)
+
+
+def load_membership(path: Path) -> Membership:
+    """CSV symbol,start,end con fechas ISO; end vacío si sigue en el índice. Un símbolo puede tener varios tramos."""
+    membership: Membership = {}
+    with path.open(newline="") as handle:
+        for row in csv.DictReader(handle):
+            end = row["end"].strip()
+            membership.setdefault(row["symbol"].strip().upper(), []).append(
+                (date.fromisoformat(row["start"].strip()), date.fromisoformat(end) if end else None)
+            )
+    return membership
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -385,10 +535,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warmup", type=int, default=260, help="sesiones iniciales sin operar")
     parser.add_argument("--equity", type=float, default=INITIAL_EQUITY)
     parser.add_argument("--out", type=Path, help="JSON con operaciones y curva de capital")
+    parser.add_argument("--commission-per-share", type=float, default=0.0, help="IB fija: 0.005")
+    parser.add_argument("--commission-min", type=float, default=0.0, help="mínimo por orden; IB fija: 1")
+    parser.add_argument("--slippage-bps", type=float, default=0.0, help="en contra en MOO y stop")
+    parser.add_argument("--membership", type=Path, help="CSV symbol,start,end: universo según la fecha")
     args = parser.parse_args(argv)
 
     market = load_csv_market(args.csv_dir) if args.csv_dir else synthetic_market(args.seed, args.symbols, args.days)
-    result = run_backtest(market, args.warmup, args.equity)
+    costs = Costs(args.commission_per_share, args.commission_min, slippage_bps=args.slippage_bps)
+    membership = load_membership(args.membership) if args.membership else None
+    result = run_backtest(market, args.warmup, args.equity, costs, membership)
     print(json.dumps(result.summary(), indent=2))
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

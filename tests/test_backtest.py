@@ -7,16 +7,20 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from ib_async import Order
+from ib_async import Order, TimeCondition
 
 import backtest
 import strategy
-from backtest import SimIB, load_csv_market, run_backtest, synthetic_market
+from backtest import Costs, SimIB, load_csv_market, load_membership, run_backtest, synthetic_market
 
 # Si cambia, ha cambiado el comportamiento de la estrategia o del simulador: no actualizar sin explicar por qué.
 GOLDEN_SEED, GOLDEN_SYMBOLS, GOLDEN_DAYS = 42, 30, 800
-# Filtro VIX desactivado temporalmente desde el 25/11 (VIX_PERCENTILE_MAX = 100); con el del AFL era c48b646a30aeb59a.
-GOLDEN_FINGERPRINT = "070a05ddff2a036e"
+# Filtro VIX desactivado temporalmente desde el 25/11 (VIX_PERCENTILE_MAX = 100).
+# 11/12/2026, decisiones del usuario: venta al cierre del AFL (take profit a las 15:59 ET; huella cfebae3dcb510157)
+# y stop a 3 × ATR en vez de 2 ×. Antes, 070a05ddff2a036e.
+# 13/12/2026: el grupo de salida se rehace cada mañana (b1000fd7186124f8 antes). Las mismas 102 operaciones y la
+# misma curva de capital: solo cambia el orden de las salidas de un mismo día, que siguen el id de la orden.
+GOLDEN_FINGERPRINT = "48949364d6b41543"
 
 
 @pytest.fixture(scope="module")
@@ -75,14 +79,14 @@ def test_csv_requires_vix(tmp_path: Path):
         load_csv_market(tmp_path)
 
 
-def _sim(*bars):
+def _sim(*bars, costs=None, membership=None):
     """Dos sesiones de historia y luego `bars` (open, high, low, close)."""
     start = date(2026, 1, 1)
     rows = [(50, 51, 49, 50), (50, 51, 49, 50), *bars]
     make = backtest._bar
     series = [make(start + timedelta(days=i), *row, 1000) for i, row in enumerate(rows)]
     vix = [make(start + timedelta(days=i), 15, 15, 15, 15, 0) for i in range(len(rows))]
-    sim = SimIB({"AAA": series, "VIX": vix}, equity=10_000)
+    sim = SimIB({"AAA": series, "VIX": vix}, equity=10_000, costs=costs, membership=membership)
     sim.today_index = 2
     return sim
 
@@ -100,7 +104,7 @@ def _contract():
 
 
 def _hold(sim):
-    sim.positions[1] = {"qty": 10, "entry_price": 50.0, "entry_date": "2026-01-01"}
+    sim.positions[1] = {"qty": 10, "entry_price": 50.0, "entry_date": "2026-01-01", "commission": 0.0}
 
 
 def test_moo_fills_at_open_and_activates_child():
@@ -141,6 +145,19 @@ def test_take_profit_fills_when_high_reaches_limit(bar_, exit_price):
     sim = _sim(bar_)
     _hold(sim)
     sim.placeOrder(_contract(), _order(3, "LMT", tif="GTC", lmtPrice=54.0))
+    sim.simulate_session()
+    assert [(t.exit_price, t.exit_reason) for t in sim.trades] == ([(exit_price, "take_profit")] if exit_price else [])
+
+
+@pytest.mark.parametrize(
+    "bar_,exit_price", [((50, 56, 49, 53), None), ((50, 56, 49, 55), 55)], ids=["touched_intraday", "closes_above"]
+)
+def test_conditioned_take_profit_fills_at_the_close(bar_, exit_price):
+    sim = _sim(bar_)
+    _hold(sim)
+    order = _order(3, "LMT", tif="GTC", lmtPrice=54.0)
+    order.conditions = [TimeCondition(isMore=True, time="20260103 15:59:00 US/Eastern")]
+    sim.placeOrder(_contract(), order)
     sim.simulate_session()
     assert [(t.exit_price, t.exit_reason) for t in sim.trades] == ([(exit_price, "take_profit")] if exit_price else [])
 
@@ -205,3 +222,84 @@ def test_modifying_an_active_child_keeps_it_active():
     sim.placeOrder(_contract(), child)
     sim.simulate_session()
     assert [t.exit_reason for t in sim.trades] == ["take_profit"]
+
+
+def test_costs_follow_ib_fixed_pricing():
+    costs = Costs(commission_per_share=0.005, commission_min=1.0, slippage_bps=10)
+    assert costs.commission(10, 50) == 1.0  # mínimo por orden
+    assert costs.commission(1000, 50) == 5.0
+    assert costs.commission(10, 5) == 0.5  # tope del 1 % del importe
+    assert costs.slip(100, +1) == pytest.approx(100.1) and costs.slip(100, -1) == pytest.approx(99.9)
+    assert Costs().commission(1000, 50) == 0.0 and Costs().slip(100, +1) == 100
+
+
+def test_costs_apply_to_market_fills_but_not_to_the_limit():
+    costs = Costs(commission_per_share=0.005, commission_min=1.0, slippage_bps=10)
+    sim = _sim((50, 51, 49, 50), (50, 56, 49, 53), costs=costs)
+    sim.placeOrder(_contract(), Order(orderId=1, action="BUY", orderType="MKT", totalQuantity=10, tif="OPG"))
+    sim.placeOrder(_contract(), _order(3, "LMT", tif="GTC", parent=1, lmtPrice=54.0))
+
+    sim.simulate_session()
+    assert sim.positions[1]["entry_price"] == pytest.approx(50.05)
+    assert sim.cash == pytest.approx(10_000 - 500.5 - 1)
+
+    sim.today_index = 3
+    sim.simulate_session()
+    trade = sim.trades[0]
+    assert trade.exit_price == 54.0
+    assert trade.pnl == pytest.approx(10 * (54 - 50.05) - 2, abs=0.01)
+    assert sim.commissions == 2
+
+
+def test_stop_fill_pays_slippage():
+    sim = _sim((50, 51, 44, 46), costs=Costs(slippage_bps=10))
+    _hold(sim)
+    sim.placeOrder(_contract(), _order(2, "STP", tif="GTC", auxPrice=45.0))
+    sim.simulate_session()
+    assert sim.trades[0].exit_price == pytest.approx(44.955)
+
+
+def test_position_closes_at_last_close_when_data_ends():
+    sim = _sim((50, 51, 49, 47))
+    sim.market["VIX"].append(backtest._bar(date(2026, 1, 4), 15, 15, 15, 15, 0))
+    sim.calendar.append(date(2026, 1, 4))
+    _hold(sim)
+    sim.placeOrder(_contract(), _order(2, "STP", tif="GTC", auxPrice=40.0))
+    sim.today_index = 3
+    sim.simulate_session()
+    assert [(t.exit_price, t.exit_reason) for t in sim.trades] == [(47, "fin_de_datos")]
+    assert sim.orders == {}
+
+
+def test_membership_limits_the_universe_by_date(tmp_path: Path):
+    path = tmp_path / "membership.csv"
+    path.write_text("symbol,start,end\naaa,2026-01-01,2026-01-02\nAAA,2026-01-03,\n")
+    membership = load_membership(path)
+    assert membership["AAA"] == [(date(2026, 1, 1), date(2026, 1, 2)), (date(2026, 1, 3), None)]
+
+    sim = _sim((50, 51, 49, 50), membership={"AAA": [(date(2026, 1, 1), date(2026, 1, 2))]})
+    sim.today_index = 1
+    assert sim.universe() == ["AAA"]
+    sim.today_index = 2
+    with pytest.raises(ValueError):
+        sim.universe()  # una lista vacía haría que run_once leyera el universo real
+
+
+def test_metrics_split_returns_by_year():
+    result = backtest.BacktestResult(
+        initial_equity=100,
+        final_equity=121,
+        trades=[],
+        equity_curve=[],
+        open_positions=0,
+        unprotected_position_days=0,
+        rejected_orders=0,
+        max_drawdown_pct=0,
+        dates=["2025-12-30", "2025-12-31", "2026-01-02"],
+        equity_close=[105, 110, 121],
+        invested=[0, 50, 0],
+    )
+    metrics = result.metrics()
+    assert metrics["yearly_pct"] == {"2025": 10.0, "2026": 10.0}
+    assert metrics["cagr_pct"] > 0
+    assert metrics["days_invested_pct"] == pytest.approx(33.3)

@@ -1,6 +1,6 @@
 """Fija el comportamiento ACTUAL de la estrategia. Si uno de estos tests cambia, ha cambiado la estrategia:
 eso requiere argumentación y confirmación explícita del usuario. Fijar no significa aprobar: también fija los
-defectos conocidos (take profit en vez de venta al cierre, cortos, reposición del stop).
+defectos conocidos (cortos, reposición del stop).
 """
 
 import asyncio
@@ -32,6 +32,7 @@ def _signal_bars(*tail, count=100):
 def test_parameters_are_pinned():
     assert (strategy.MAX_POSITIONS, strategy.MARGIN_PCT, strategy.POSITION_SIZE_PCT_OF_EQUITY) == (10, 50, 20.0)
     assert (strategy.HH_LOOKBACK_DAYS, strategy.ATR_PERIOD, strategy.ATR_MULTIPLIER) == (63, 20, 2)
+    assert strategy.STOP_ATR_MULTIPLIER == 3  # decisión del usuario del 11/12/2026; el AFL usa 2
     assert (strategy.BREAKOUT_WINDOW_DAYS, strategy.HV_LOOKBACK_DAYS) == (10, 252)
     assert (strategy.VIX_LOOKBACK_DAYS, strategy.VIX_PERCENTILE_MAX) == (100, 100)  # temporal desde el 25/11; AFL: 85
     assert len(strategy.load_universe()) == 501 and "BRK B" in strategy.load_universe()
@@ -46,8 +47,8 @@ def test_atr_on_flat_bars():
 def test_breakout_then_red_pullback_is_a_buy_with_atr_of_previous_bar():
     bars = _signal_bars(BREAKOUT, HOLD, HOLD, HOLD, PULLBACK_RED)
     stop_distance = strategy.entry_signal(bars)
-    assert stop_distance == pytest.approx(2 * strategy.atr_series(bars)[-2])  # SLatentry = Ref(ATRvar, -1)
-    assert stop_distance == pytest.approx(4.6859, abs=1e-4)
+    assert stop_distance == pytest.approx(3 * strategy.atr_series(bars)[-2])  # 3 × Ref(ATRvar, -1)
+    assert stop_distance == pytest.approx(7.0289, abs=1e-4)
 
 
 def test_breakout_level_uses_atr_including_breakout_bar():
@@ -113,10 +114,26 @@ async def test_entry_bracket_orders(ib):
     assert (take_profit.action, take_profit.orderType, take_profit.totalQuantity) == ("SELL", "LMT", 408)
     assert (take_profit.lmtPrice, take_profit.tif, take_profit.parentId) == (52.0, "GTC", parent.orderId)
     assert (take_profit.ocaGroup, take_profit.ocaType, take_profit.transmit) == (group, 1, True)
+    assert _activation(take_profit) == _today_close_minute()  # venta al cierre del AFL
     position = strategy.load_positions()[0]
     assert (position["stop_order_id"], position["exit_order_id"]) == (stop.orderId, take_profit.orderId)
     assert position["oca_group"] == group  # update_exit_order recrea el take profit en este mismo grupo
     assert position["entry_atr"] == 4.0
+
+
+def _activation(order):
+    (condition,) = order.conditions
+    return condition.isMore, condition.time
+
+
+def _today_close_minute():
+    today = datetime.now(ZoneInfo("US/Eastern")).strftime("%Y%m%d")
+    return True, f"{today} 15:59:00 US/Eastern"
+
+
+def test_exit_condition_uses_new_york_date():
+    madrid_after_midnight_ny_before = datetime(2026, 12, 11, 0, 30, tzinfo=ZoneInfo("Europe/Madrid"))
+    assert strategy.exit_condition(madrid_after_midnight_ny_before).time == "20261210 15:59:00 US/Eastern"
 
 
 def _tracked(con_id=1, exit_order_id=None):
@@ -134,17 +151,25 @@ def _tracked(con_id=1, exit_order_id=None):
     )
 
 
+def _live(order_id, order_type="STP", price=44.0, status="Cancelled", conditions=()):
+    """Orden viva que devuelve IB. `status` es el que tendrá a los 5 s, tras cancelarla."""
+    order = SimpleNamespace(orderId=order_id, orderType=order_type, auxPrice=price, lmtPrice=price,
+                            conditions=list(conditions))
+    return SimpleNamespace(order=order, orderStatus=SimpleNamespace(status=status))
+
+
 async def test_sync_sends_take_profit_at_two_close_high(ib):
     _tracked()
-    ib.openTrades.return_value = [SimpleNamespace(order=SimpleNamespace(orderId=7))]
+    ib.openTrades.return_value = [_live(7)]
     ib.reqPositionsAsync.return_value = [SimpleNamespace(contract=SimpleNamespace(conId=1), position=408.0)]
     ib.reqHistoricalDataAsync.return_value = [bar(50, 51, 49, 52), bar(50, 51, 49, 50)]
 
     await strategy.sync_positions(ib)
 
-    (_, order), = ib.placed
+    (_, stop), (_, order) = ib.placed
     assert (order.action, order.orderType, order.tif) == ("SELL", "LMT", "GTC")
-    assert (order.totalQuantity, order.lmtPrice, order.ocaGroup, order.ocaType) == (408, 52.0, "pos_1", 1)
+    assert (order.totalQuantity, order.lmtPrice, order.ocaGroup, order.ocaType) == (408, 52.0, stop.ocaGroup, 1)
+    assert _activation(order) == _today_close_minute()
     assert strategy.load_positions()[0]["exit_order_id"] == order.orderId
 
 
@@ -184,7 +209,7 @@ async def test_run_once_buys_lowest_volatility_signals_up_to_free_slots(ib, monk
     ib.qualifyContractsAsync.side_effect = _qualify_with_ids
     _tracked(con_id=1)  # una posición abierta: quedan 9 huecos
     ib.reqPositionsAsync.return_value = [_long()]
-    ib.openTrades.return_value = [SimpleNamespace(order=SimpleNamespace(orderId=7))]
+    ib.openTrades.return_value = [_live(7)]
 
     def history(contract, **kwargs):
         if kwargs["durationStr"] != strategy.HISTORY_DURATION:
@@ -228,31 +253,35 @@ def _long(qty=408.0):
     return SimpleNamespace(contract=SimpleNamespace(conId=1, symbol="AAA"), position=qty, avgCost=48.0)
 
 
-async def test_finished_take_profit_gets_a_new_order_id(ib):
-    """Reutilizar el id de una orden terminada da el error 103, probado en demo."""
+@pytest.mark.parametrize("old_status,alarm", [("Cancelled", False), ("Submitted", True)])
+async def test_exit_group_is_renewed_every_morning(ib, monkeypatch, old_status, alarm):
+    """Modificar una condición ya cumplida no la vuelve a armar y cancelar un miembro del OCA arrastra al otro
+    (demo, 11/12/2026): cada mañana se cancelan el stop y el take profit y se crean los dos en un grupo nuevo, el
+    stop al mismo nivel y el take profit con la condición de hoy. Reutilizar un id terminado da el error 103."""
+    events = _capture_events(monkeypatch)
     _tracked(exit_order_id=99)
-    ib.openTrades.return_value = [SimpleNamespace(order=SimpleNamespace(orderId=7))]
+    yesterday = strategy.exit_condition(datetime(2026, 12, 10, 12, tzinfo=ZoneInfo("US/Eastern")))
+    old_stop, old_take_profit = _live(7, status=old_status), _live(99, "LMT", 51.0, conditions=[yesterday])
+    ib.openTrades.return_value = [old_stop, old_take_profit]
     ib.reqPositionsAsync.return_value = [_long()]
     ib.reqHistoricalDataAsync.return_value = [bar(50, 51, 49, 52), bar(50, 51, 49, 50)]
 
     await strategy.sync_positions(ib)
 
-    (_, order), = ib.placed
-    assert order.orderId != 99
-    assert strategy.load_positions()[0]["exit_order_id"] == order.orderId
-
-
-async def test_live_take_profit_is_modified_not_duplicated(ib):
-    """El take profit vivo se modifica cada mañana: nunca se cancela ni se duplica."""
-    _tracked(exit_order_id=99)
-    ib.openTrades.return_value = [SimpleNamespace(order=SimpleNamespace(orderId=i)) for i in (7, 99)]
-    ib.reqPositionsAsync.return_value = [_long()]
-    ib.reqHistoricalDataAsync.return_value = [bar(50, 51, 49, 52), bar(50, 51, 49, 50)]
-
-    await strategy.sync_positions(ib)
-
-    (_, order), = ib.placed
-    assert order.orderId == 99
+    assert [c.args[0] for c in ib.cancelOrder.call_args_list] == [old_stop.order, old_take_profit.order]
+    (_, stop), (_, take_profit) = ib.placed
+    assert (stop.action, stop.orderType, stop.totalQuantity, stop.auxPrice, stop.tif) == ("SELL", "STP", 408, 44.0,
+                                                                                         "GTC")
+    assert stop.parentId == 0 and stop.ocaGroup not in ("pos_1", "") and stop.orderId != 7
+    assert (take_profit.lmtPrice, take_profit.ocaGroup, take_profit.ocaType) == (52.0, stop.ocaGroup, 1)
+    assert take_profit.orderId not in (99, stop.orderId)
+    assert _activation(take_profit) == _today_close_minute()
+    saved = strategy.load_positions()[0]
+    assert (saved["stop_order_id"], saved["exit_order_id"], saved["oca_group"]) == (
+        stop.orderId, take_profit.orderId, stop.ocaGroup)
+    names = [e for e, _ in events]
+    assert "order.exit_renewed" in names and "position.stop_replaced" not in names
+    assert ("position.exit_cancel_unconfirmed" in names) is alarm
 
 
 @pytest.mark.parametrize("tracked", [True, False], ids=["tracked", "untracked"])
@@ -384,7 +413,7 @@ async def test_unresponsive_ib_changes_nothing(ib, monkeypatch):
 async def test_live_stop_raises_no_alarm(ib, monkeypatch):
     events = _capture_events(monkeypatch)
     _tracked()
-    ib.openTrades.return_value = [SimpleNamespace(order=SimpleNamespace(orderId=7))]
+    ib.openTrades.return_value = [_live(7)]
     ib.reqPositionsAsync.return_value = [_long()]
     ib.reqHistoricalDataAsync.return_value = [bar(50, 51, 49, 52), bar(50, 51, 49, 50)]
 

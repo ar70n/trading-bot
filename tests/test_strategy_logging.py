@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 
 import pytest
 
 import strategy
+from ib_mocks import bar, flat_bars
+from test_strategy_characterization import BREAKOUT, HOLD, PULLBACK_RED, _signal_bars
 
 
 @pytest.mark.parametrize("values,equity", [(None, "100000.0 USD"), ([], None)], ids=["cached", "missing"])
@@ -36,3 +39,60 @@ async def test_sync_logs_cached_equity_every_day(ib, caplog):
 
     assert "Equity (NetLiquidation en caché): 100000.0 USD" in caplog.messages
     assert not ib.accountSummaryAsync.called
+
+
+# El desglose del cribado dice en qué condición del Buy se queda cada valor, sin cambiar la señal.
+@pytest.mark.parametrize(
+    "tail,reason",
+    [
+        ((PULLBACK_RED,), "sin_nivel"),  # la vela es la propia ruptura: no hay nivel de ayer
+        ((BREAKOUT, *[HOLD] * 9, PULLBACK_RED), "sin_ruptura"),  # la ruptura es de hace 11 sesiones
+        ((BREAKOUT, bar(51, 53, 49, 52), PULLBACK_RED), "sin_nivel"),
+        ((BREAKOUT, bar(52, 53, 50.3, 51)), "minimo_sobre_nivel"),
+        ((BREAKOUT, HOLD, bar(49, 53, 49, 50)), "cierre_sobre_apertura"),
+    ],
+)
+def test_entry_signal_records_first_failed_condition(tail, reason):
+    rejected = Counter()
+    bars = _signal_bars(*tail)
+    assert strategy.entry_signal(bars, rejected) is None is strategy.entry_signal(bars)
+    assert rejected == {reason: 1}
+
+
+def test_entry_signal_records_nothing_on_a_buy():
+    rejected = Counter()
+    assert strategy.entry_signal(_signal_bars(BREAKOUT, PULLBACK_RED), rejected) is not None
+    assert not rejected
+
+
+async def test_scanner_result_breaks_down_the_universe(ib, monkeypatch):
+    events = []
+    monkeypatch.setattr(strategy, "emit", lambda event, **fields: events.append((event, fields)))
+
+    def qualify(*contracts):
+        for i, contract in enumerate(contracts, start=1):
+            contract.conId = i
+        return list(contracts)
+
+    def history(contract, **kwargs):
+        if contract.symbol == "ERR":
+            raise TimeoutError
+        return {
+            "FLAT": flat_bars(300),
+            "NONE": [],
+            "SHORT": flat_bars(10),
+            "BUY": _signal_bars(BREAKOUT, PULLBACK_RED, count=300),
+        }[contract.symbol]
+
+    ib.qualifyContractsAsync.side_effect = qualify
+    ib.reqHistoricalDataAsync.side_effect = history
+
+    signals = await strategy.scan_candidates(ib, ["FLAT", "NONE", "ERR", "SHORT", "BUY"])
+
+    assert [s[0].symbol for s in signals] == ["BUY"]
+    fields = dict(events)["scanner.result"]
+    assert (fields["universe"], fields["qualified"], fields["count"]) == (5, 5, 1)
+    assert fields["rejected"] == {
+        "sin_datos": 2, "historico_corto": 1, "sin_ruptura": 1, "sin_nivel": 0, "minimo_sobre_nivel": 0,
+        "cierre_sobre_apertura": 0, "sin_atr": 0,
+    }

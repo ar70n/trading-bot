@@ -3,10 +3,14 @@
 Se ejecuta una vez al día antes de la apertura (cron a las 10:00 de Madrid), con barras hasta el cierre de ayer:
 
 - Entrada: Market-on-Open (tif='OPG'), que se ejecuta en la apertura de hoy con el bot ya desconectado.
-- Stop: hijo GTC de la MOO, a `close - SLatentry` (2 × ATR(20) de la víspera, una distancia fija; el cierre aproxima
+- Stop: hijo GTC de la MOO, a `close - SLatentry` (3 × ATR(20) de la víspera, una distancia fija; el AFL usa 2 ×,
+  decisión del usuario del 11/12/2026; el cierre aproxima
   la apertura).
-- Salida: el AFL vende al cierre si `C > Ref(HHV(C,2),-1)`; aquí es un take profit GTC en ese umbral que se
-  modifica cada mañana (decisión del usuario del 6/11/2026: la LOC no se podía combinar con el stop en IB).
+- Salida: el AFL vende al cierre si `C > Ref(HHV(C,2),-1)`. Aquí es un límite de venta GTC en ese umbral con una
+  TimeCondition que solo lo activa a las 15:59 de Nueva York: vende si en el último minuto el precio lo supera
+  (decisión del usuario del 11/12/2026). Cada mañana se mueven el umbral y la condición al día de hoy. La LOC no
+  se podía combinar con el stop en IB. Si un día el bot no se ejecuta, la condición de ayer ya se cumplió y el
+  límite queda activo toda la sesión con el umbral de ayer.
 
 Stop y take profit comparten un grupo OCA: si salta uno, IB cancela el otro.
 """
@@ -14,12 +18,13 @@ Stop y take profit comparten un grupo OCA: si salta uno, IB cancela el otro.
 import asyncio
 import logging
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from ib_async import IB, Index, MarketOrder, Order, OrderStatus, Stock, StopOrder
+from ib_async import IB, Index, MarketOrder, Order, OrderStatus, Stock, StopOrder, TimeCondition
 
 from demo_guard import assert_session_is_demo
 from events import emit
@@ -35,17 +40,23 @@ POSITION_SIZE_PCT_OF_EQUITY = (200 if MARGIN_PCT == 50 else 100) / MAX_POSITIONS
 
 HH_LOOKBACK_DAYS = 21 * 3   # 63 sesiones
 ATR_PERIOD = 20
-ATR_MULTIPLIER = 2
+ATR_MULTIPLIER = 2  # nivel de compra: L - 2 × ATR
+STOP_ATR_MULTIPLIER = 3  # distancia del stop; el AFL usa 2 (decisión del usuario del 11/12/2026)
 BREAKOUT_WINDOW_DAYS = 10
 HV_LOOKBACK_DAYS = 252
 OPEN_ORDERS_TIMEOUT_S = 15
 STOP_CHECK_DELAY_S = 5
 OCA_TYPE = 1  # bracket clásico: al ejecutarse el stop o el take profit, IB cancela el otro
+EXIT_TIME_ET = "15:59:00"  # el take profit solo se activa en el último minuto: la venta al cierre del AFL
+MARKET_TZ = "US/Eastern"
 
 # Cribado propio: el AFL se evalúa sobre barras diarias de un universo fijo, sin escáner de IB ni filtros añadidos
 UNIVERSE_FILE = Path(__file__).with_name("sp500.txt")
 HISTORY_DURATION = "2 Y"  # cubre HV (252 + 1 cierres) y el arranque del ATR de Wilder
 SCAN_CONCURRENCY = 20     # peticiones de histórico simultáneas; IB admite hasta 50
+# Embudo del cribado en `scanner.result`, en el orden en que se evalúan las condiciones del Buy (solo para el log).
+REJECT_REASONS = ("sin_datos", "historico_corto", "sin_ruptura", "sin_nivel", "minimo_sobre_nivel",
+                  "cierre_sobre_apertura", "sin_atr")
 
 VIX_LOOKBACK_DAYS = 100
 # TEMPORAL, decisión del usuario del 25/11/2026: con 100 el filtro deja entrar siempre, para probar en demo ciclos
@@ -140,14 +151,19 @@ def atr_series(bars, period=ATR_PERIOD):
     return series
 
 
-def entry_signal(bars):
-    """Buy del AFL en la última barra, sin el filtro del VIX. Devuelve SLatentry = Ref(ATRvar, -1) o None.
+def entry_signal(bars, rejected: Counter | None = None):
+    """Buy del AFL en la última barra, sin el filtro del VIX. Devuelve la distancia del stop, 3 × ATR(20) de la víspera
+    (el SLatentry = Ref(ATRvar, -1) del AFL es 2 ×), o None.
 
         H_breakout = H > Ref(HHV(H, 63), -1);  H_breakout_count = BarsSince(H_breakout) < 10
         Limit_buy:  L - ATRvar en cada ruptura; se mantiene en la ventana; se anula si L < Ref(Limit_buy, -1)
         Buy = H_breakout_count && L < Ref(Limit_buy, -1) && C < O
+
+    Solo para el log: si se pasa `rejected`, anota en él la primera condición que falla. No cambia el resultado.
     """
     if len(bars) < HH_LOOKBACK_DAYS + 2:
+        if rejected is not None:
+            rejected["historico_corto"] += 1
         return None
     atr = atr_series(bars)
     limit_buy = [None] * len(bars)
@@ -168,9 +184,17 @@ def entry_signal(bars):
     in_window = last_breakout is not None and last - last_breakout < BREAKOUT_WINDOW_DAYS
     previous = limit_buy[last - 1]
     buy = in_window and previous is not None and bars[last].low < previous and bars[last].close < bars[last].open
+    if rejected is not None and (not buy or atr[last - 1] is None):
+        rejected[
+            "sin_ruptura" if not in_window
+            else "sin_nivel" if previous is None
+            else "minimo_sobre_nivel" if not bars[last].low < previous
+            else "cierre_sobre_apertura" if not bars[last].close < bars[last].open
+            else "sin_atr"
+        ] += 1
     if not buy or atr[last - 1] is None:
         return None
-    return atr[last - 1] * ATR_MULTIPLIER
+    return atr[last - 1] * STOP_ATR_MULTIPLIER
 
 
 async def get_daily_bars(ib: IB, contract, duration: str):
@@ -248,6 +272,7 @@ async def scan_candidates(ib: IB, symbols):
     contracts = [Stock(symbol, "SMART", "USD") for symbol in symbols]
     qualified = [c for c in await ib.qualifyContractsAsync(*contracts) if isinstance(c, Stock) and c.conId]
     limit = asyncio.Semaphore(SCAN_CONCURRENCY)
+    rejected: Counter = Counter()  # solo para el log: en qué condición del Buy se queda cada valor
 
     async def evaluate(contract):
         async with limit:
@@ -255,12 +280,16 @@ async def scan_candidates(ib: IB, symbols):
                 bars = await get_daily_bars(ib, contract, HISTORY_DURATION)
             except Exception:
                 logger.warning("%s: sin histórico diario", contract.symbol, exc_info=True)
+                rejected["sin_datos"] += 1
                 return None
-        stop_distance = entry_signal(bars) if bars else None
+        if not bars:
+            rejected["sin_datos"] += 1
+        stop_distance = entry_signal(bars, rejected) if bars else None
         return (contract, bars, stop_distance) if stop_distance else None
 
     signals = [s for s in await asyncio.gather(*(evaluate(c) for c in qualified)) if s is not None]
-    emit("scanner.result", universe=len(symbols), qualified=len(qualified), count=len(signals))
+    emit("scanner.result", universe=len(symbols), qualified=len(qualified), count=len(signals),
+         rejected={reason: rejected[reason] for reason in REJECT_REASONS})
     logger.info("Cribado: %d de %d símbolos dan señal de compra", len(signals), len(symbols))
     return signals
 
@@ -335,6 +364,12 @@ def exit_threshold(bars):
     return max(bars[-1].close, bars[-2].close)
 
 
+def exit_condition(now: datetime | None = None) -> TimeCondition:
+    """Activa el take profit hoy a EXIT_TIME_ET. El bot corre antes de la apertura: hoy es el mismo día en NY."""
+    today = (now or datetime.now(ZoneInfo(MARKET_TZ))).astimezone(ZoneInfo(MARKET_TZ)).strftime("%Y%m%d")
+    return TimeCondition(isMore=True, time=f"{today} {EXIT_TIME_ET} {MARKET_TZ}")
+
+
 def build_take_profit_order(quantity: int, limit_price: float, oca_group: str):
     order = Order()
     order.action = "SELL"
@@ -344,12 +379,14 @@ def build_take_profit_order(quantity: int, limit_price: float, oca_group: str):
     order.tif = "GTC"  # vive con la posición aunque el bot no se ejecute algún día
     order.ocaGroup = oca_group
     order.ocaType = OCA_TYPE
+    order.conditions = [exit_condition()]
     return order
 
 
 async def update_exit_order(ib: IB, contract, pos: dict, quantity: int):
-    """Lleva el take profit al umbral de hoy. Uno vivo se modifica, nunca se cancela: cancelar un miembro de
-    un grupo OCA puede arrastrar al stop."""
+    """Lleva el take profit al umbral de hoy y su activación a las 15:59 de hoy. Tras renew_exit_group o
+    replace_missing_stop no queda ninguno vivo y se crea otro en el grupo nuevo. Solo se modifica uno vivo cuando
+    no se pudo rehacer el grupo; entonces su condición, si ya se cumplió, no vuelve a armarse."""
     bars = await get_daily_bars(ib, contract, "5 D")
     if len(bars) < 2:
         return
@@ -362,6 +399,7 @@ async def update_exit_order(ib: IB, contract, pos: dict, quantity: int):
         order = live
         order.lmtPrice = round(threshold, 2)
         order.totalQuantity = quantity
+        order.conditions = [exit_condition()]
     else:
         order = build_take_profit_order(quantity, threshold, pos["oca_group"])
         order.orderId = ib.client.getReqId()
@@ -378,11 +416,43 @@ def _emit_stop_missing(pos: dict, ib_pos, reason: str) -> None:
          stop_order_id=pos["stop_order_id"], qty=ib_pos.position, reason=reason)
 
 
+def _place_stop(ib: IB, contract, pos: dict, quantity: int, stop_price: float):
+    """Stop GTC en un grupo OCA nuevo (IB no admite reutilizar uno terminado), sin take profit: lo crea
+    update_exit_order en el mismo grupo."""
+    con_id = pos["con_id"]
+    stop = StopOrder("SELL", quantity, stop_price)
+    stop.orderId = ib.client.getReqId()
+    stop.ocaGroup = f"pos_{con_id}_{stop.orderId}"
+    stop.ocaType = OCA_TYPE
+    stop.tif = "GTC"
+    trade = ib.placeOrder(contract, stop)
+    update_position(con_id, stop_order_id=stop.orderId, oca_group=stop.ocaGroup, exit_order_id=None)
+    pos.update(stop_order_id=stop.orderId, oca_group=stop.ocaGroup, exit_order_id=None)
+    return trade
+
+
+def renew_exit_group(ib: IB, contract, pos: dict, ib_pos, live_orders: dict):
+    """Rehace cada mañana el stop y el take profit en un grupo OCA nuevo. Modificar una TimeCondition ya cumplida
+    no la vuelve a armar (probado en demo el 11/12/2026), así que el take profit de ayer se cancela y
+    update_exit_order crea otro con la condición de hoy. En un OCA de tipo 1 cancelar un miembro arrastra al
+    otro, así que se cancelan los dos y el stop vuelve al mismo nivel. El bot corre antes de la apertura, cuando
+    un stop no puede saltar. Devuelve (stop nuevo, órdenes viejas canceladas)."""
+    old_ids = (pos["stop_order_id"], pos["exit_order_id"])
+    old_trades = [t for t in ib.openTrades() if t.order.orderId in old_ids]
+    for trade in old_trades:
+        ib.cancelOrder(trade.order)
+    level = live_orders[pos["stop_order_id"]].auxPrice
+    stop_trade = _place_stop(ib, contract, pos, int(ib_pos.position), level)
+    emit("order.exit_renewed", symbol=pos["symbol"], stop_order_id=pos["stop_order_id"], stop_price=level,
+         oca_group=pos["oca_group"], qty=ib_pos.position)
+    return stop_trade, old_trades
+
+
 async def replace_missing_stop(ib: IB, contract, pos: dict, ib_pos):
     """Repone el stop perdido al nivel de entrada real menos la distancia original, en un grupo OCA nuevo:
     IB no admite reutilizar uno terminado. El take profit del grupo viejo se cancela y update_exit_order crea
     otro en el grupo nuevo, así que nunca quedan dos órdenes de venta sin OCA entre ellas.
-    Devuelve (stop enviado, take profit viejo cancelado o None), o None si no se repuso.
+    Devuelve (stop enviado, [take profit viejo cancelado]), o None si no se repuso.
     Mira todos los clientes: un stop ajeno también cuenta."""
     con_id = pos["con_id"]
     try:
@@ -400,22 +470,14 @@ async def replace_missing_stop(ib: IB, contract, pos: dict, ib_pos):
         _emit_stop_missing(pos, ib_pos, reason)
         return None
 
-    old_exit = next((t for t in ib.openTrades() if t.order.orderId == pos["exit_order_id"]), None)
-    if old_exit is not None:
+    old_exits = [t for t in ib.openTrades() if t.order.orderId == pos["exit_order_id"]]
+    for old_exit in old_exits:
         ib.cancelOrder(old_exit.order)
 
-    stop = StopOrder("SELL", int(ib_pos.position), stop_price)
-    stop.orderId = ib.client.getReqId()
-    stop.ocaGroup = f"pos_{con_id}_{stop.orderId}"
-    stop.ocaType = OCA_TYPE
-    stop.tif = "GTC"
-    trade = ib.placeOrder(contract, stop)
-
-    update_position(con_id, stop_order_id=stop.orderId, oca_group=stop.ocaGroup, exit_order_id=None)
-    pos.update(stop_order_id=stop.orderId, oca_group=stop.ocaGroup, exit_order_id=None)
-    emit("position.stop_replaced", level=logging.WARNING, symbol=pos["symbol"], order_id=stop.orderId,
+    trade = _place_stop(ib, contract, pos, int(ib_pos.position), stop_price)
+    emit("position.stop_replaced", level=logging.WARNING, symbol=pos["symbol"], order_id=pos["stop_order_id"],
          stop_price=stop_price, qty=ib_pos.position)
-    return trade, old_exit
+    return trade, old_exits
 
 
 async def sync_positions(ib: IB):
@@ -450,6 +512,7 @@ async def sync_positions(ib: IB):
             emit("position.untracked_long", level=logging.CRITICAL, con_id=con_id,
                  symbol=p.contract.symbol, qty=p.position)
 
+    renewed = []
     for pos in tracked:
         ib_pos = ib_positions.get(pos["con_id"])
         if ib_pos is None:
@@ -472,21 +535,25 @@ async def sync_positions(ib: IB):
 
         contract = Stock(conId=pos["con_id"], exchange=pos["exchange"], currency=pos["currency"])
         await ib.qualifyContractsAsync(contract)
-        replaced = None
-        if pos["stop_order_id"] not in live_orders:
+        if pos["stop_order_id"] in live_orders:
+            replaced = renew_exit_group(ib, contract, pos, ib_pos, live_orders)
+        else:
             replaced = await replace_missing_stop(ib, contract, pos, ib_pos)
         await update_exit_order(ib, contract, pos, int(abs(ib_pos.position)))
-
-        # Que IB rechace el stop repuesto, o no cancele el take profit viejo, debe saberse hoy, no mañana.
         if replaced is not None:
-            stop_trade, old_exit = replaced
-            await asyncio.sleep(STOP_CHECK_DELAY_S)
-            if stop_trade.orderStatus.status in OrderStatus.DoneStates:
-                _emit_stop_missing(pos, ib_pos, f"stop repuesto terminado: {stop_trade.orderStatus.status}")
-            if old_exit is not None and old_exit.orderStatus.status not in OrderStatus.DoneStates:
+            renewed.append((pos, ib_pos, *replaced))
+
+    # Que IB rechace un stop nuevo, o no cancele una orden de un grupo viejo, debe saberse hoy, no mañana.
+    if renewed:
+        await asyncio.sleep(STOP_CHECK_DELAY_S)
+    for pos, ib_pos, stop_trade, old_trades in renewed:
+        if stop_trade.orderStatus.status in OrderStatus.DoneStates:
+            _emit_stop_missing(pos, ib_pos, f"stop nuevo terminado: {stop_trade.orderStatus.status}")
+        for old in old_trades:
+            if old.orderStatus.status not in OrderStatus.DoneStates:
                 # Dos ventas sin OCA entre ellas: si se ejecutan las dos, queda un corto.
                 emit("position.exit_cancel_unconfirmed", level=logging.CRITICAL, symbol=pos["symbol"],
-                     order_id=old_exit.order.orderId, status=old_exit.orderStatus.status)
+                     order_id=old.order.orderId, order_type=old.order.orderType, status=old.orderStatus.status)
 
 async def is_trading_day(ib: IB) -> bool:
     """Comprueba si hoy hay sesión abierta usando el calendario de negociación
