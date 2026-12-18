@@ -162,6 +162,7 @@ async def test_observer_logs_order_lifecycle(log_path):
     ib.errorEvent.emit(5, 201, "rechazada", None)
     ib.errorEvent.emit(5, 399, "Warning: Your order will not be placed at the exchange until 09:30", None)
     ib.errorEvent.emit(-1, 2104, "granja ok", None)
+    ib.errorEvent.emit(6, 202, "Order Canceled - reason:", None)
     ib.disconnectedEvent.emit()
     await observed.reqPositionsAsync()
 
@@ -172,7 +173,7 @@ async def test_observer_logs_order_lifecycle(log_path):
     assert by_event["fill"]["exec_id"] == "e1" and by_event["fill"]["source"] == "live"
     assert "connection.disconnected" in by_event
     levels = {line["code"]: line["level"] for line in lines if line["event"] == "ib.error"}
-    assert levels == {201: "ERROR", 399: "WARNING", 2104: "INFO"}  # 399 no cuenta en daily.summary.errors
+    assert levels == {201: "ERROR", 202: "WARNING", 399: "WARNING", 2104: "INFO"}  # ni 399 ni 202 cuentan como errores
     assert "ib.reqPositionsAsync" in emit_daily_summary("ok", exit_code=0)["latency"]
     assert ib.placed[0][1] is order
 
