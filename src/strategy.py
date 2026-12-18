@@ -13,6 +13,9 @@ Se ejecuta una vez al día antes de la apertura (cron a las 10:00 de Madrid), co
   límite queda activo toda la sesión con el umbral de ayer.
 
 Stop y take profit comparten un grupo OCA: si salta uno, IB cancela el otro.
+
+Las reglas propias de la estrategia van en `MarketStructure`, que cumple la interfaz `strategy_api.Strategy`; el resto
+del módulo es el motor, que acepta otra estrategia con el argumento `rules` de `run_once`.
 """
 
 import asyncio
@@ -22,12 +25,14 @@ from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from ib_async import IB, Index, MarketOrder, Order, OrderStatus, Stock, StopOrder, TimeCondition
 
 from demo_guard import assert_session_is_demo
 from events import emit
+from strategy_api import Signal, Strategy
 
 logger = logging.getLogger("strategy")
 
@@ -57,6 +62,7 @@ SCAN_CONCURRENCY = 20     # peticiones de histórico simultáneas; IB admite has
 # Embudo del cribado en `scanner.result`, en el orden en que se evalúan las condiciones del Buy (solo para el log).
 REJECT_REASONS = ("sin_datos", "historico_corto", "sin_ruptura", "sin_nivel", "minimo_sobre_nivel",
                   "cierre_sobre_apertura", "sin_atr")
+EXIT_HISTORY_DURATION = "5 D"  # basta para los 2 últimos cierres del take profit
 
 VIX_LOOKBACK_DAYS = 100
 # TEMPORAL, decisión del usuario del 25/11/2026: con 100 el filtro deja entrar siempre, para probar en demo ciclos
@@ -267,8 +273,9 @@ def load_universe(path=UNIVERSE_FILE):
     return [line.strip() for line in path.read_text().splitlines() if line.strip() and not line.startswith("#")]
 
 
-async def scan_candidates(ib: IB, symbols):
-    """Evalúa el AFL sobre las barras diarias de cada símbolo. Devuelve (contrato, barras, distancia del stop)."""
+async def scan_candidates(ib: IB, symbols, rules: Strategy | None = None) -> list[Signal]:
+    """Evalúa la señal de entrada de la estrategia (por defecto, el AFL) sobre las barras diarias de cada símbolo."""
+    strat: Strategy = rules or MarketStructure()
     contracts = [Stock(symbol, "SMART", "USD") for symbol in symbols]
     qualified = [c for c in await ib.qualifyContractsAsync(*contracts) if isinstance(c, Stock) and c.conId]
     limit = asyncio.Semaphore(SCAN_CONCURRENCY)
@@ -277,19 +284,19 @@ async def scan_candidates(ib: IB, symbols):
     async def evaluate(contract):
         async with limit:
             try:
-                bars = await get_daily_bars(ib, contract, HISTORY_DURATION)
+                bars = await get_daily_bars(ib, contract, strat.history_duration)
             except Exception:
                 logger.warning("%s: sin histórico diario", contract.symbol, exc_info=True)
                 rejected["sin_datos"] += 1
                 return None
         if not bars:
             rejected["sin_datos"] += 1
-        stop_distance = entry_signal(bars, rejected) if bars else None
-        return (contract, bars, stop_distance) if stop_distance else None
+        stop_distance = strat.entry_signal(bars, rejected) if bars else None
+        return Signal(contract, bars, stop_distance) if stop_distance else None
 
     signals = [s for s in await asyncio.gather(*(evaluate(c) for c in qualified)) if s is not None]
     emit("scanner.result", universe=len(symbols), qualified=len(qualified), count=len(signals),
-         rejected={reason: rejected[reason] for reason in REJECT_REASONS})
+         rejected={reason: rejected[reason] for reason in strat.reject_reasons})
     logger.info("Cribado: %d de %d símbolos dan señal de compra", len(signals), len(symbols))
     return signals
 
@@ -302,11 +309,11 @@ def rank_candidates(signals):
 
 
 async def submit_entry_bracket(ib: IB, contract, entry: dict, stop_distance: float, reference_price: float,
-                               exit_threshold: float):
+                               exit_threshold: float, size_pct: float = POSITION_SIZE_PCT_OF_EQUITY):
     """Envía de una vez: MOO de compra (ejecuta en la apertura de hoy) + stop de protección y take profit como
     hijas del MOO, usando reference_price (cierre del día de la señal) como proxy del precio de entrada real."""
     equity = await get_equity(ib)
-    notional = equity * POSITION_SIZE_PCT_OF_EQUITY / 100
+    notional = equity * size_pct / 100
     if not reference_price or reference_price <= 0:
         return
     quantity = int(notional // reference_price)
@@ -383,14 +390,15 @@ def build_take_profit_order(quantity: int, limit_price: float, oca_group: str):
     return order
 
 
-async def update_exit_order(ib: IB, contract, pos: dict, quantity: int):
+async def update_exit_order(ib: IB, contract, pos: dict, quantity: int, rules: Strategy | None = None):
     """Lleva el take profit al umbral de hoy y su activación a las 15:59 de hoy. Tras renew_exit_group o
     replace_missing_stop no queda ninguno vivo y se crea otro en el grupo nuevo. Solo se modifica uno vivo cuando
     no se pudo rehacer el grupo; entonces su condición, si ya se cumplió, no vuelve a armarse."""
-    bars = await get_daily_bars(ib, contract, "5 D")
+    strat: Strategy = rules or MarketStructure()
+    bars = await get_daily_bars(ib, contract, strat.exit_history_duration)
     if len(bars) < 2:
         return
-    threshold = exit_threshold(bars)
+    threshold = strat.exit_threshold(bars)
 
     # El vivo se modifica sobre la orden que devuelve IB, que conserva su madre y su grupo.
     # Uno terminado no se puede reutilizar (IB: error 103, id duplicado): se crea otro.
@@ -480,7 +488,7 @@ async def replace_missing_stop(ib: IB, contract, pos: dict, ib_pos):
     return trade, old_exits
 
 
-async def sync_positions(ib: IB):
+async def sync_positions(ib: IB, rules: Strategy | None = None):
     """Para cada posición en tracking: si ya no existe en IB (nunca llegó a
     ejecutarse, o ya cerró por stop/take profit), se limpia. Si sigue abierta,
     se actualiza su take profit con el umbral de hoy."""
@@ -512,7 +520,7 @@ async def sync_positions(ib: IB):
             emit("position.untracked_long", level=logging.CRITICAL, con_id=con_id,
                  symbol=p.contract.symbol, qty=p.position)
 
-    renewed = []
+    renewed: list[tuple[Any, ...]] = []  # (posición, posición en IB, stop nuevo, órdenes viejas)
     for pos in tracked:
         ib_pos = ib_positions.get(pos["con_id"])
         if ib_pos is None:
@@ -539,7 +547,7 @@ async def sync_positions(ib: IB):
             replaced = renew_exit_group(ib, contract, pos, ib_pos, live_orders)
         else:
             replaced = await replace_missing_stop(ib, contract, pos, ib_pos)
-        await update_exit_order(ib, contract, pos, int(abs(ib_pos.position)))
+        await update_exit_order(ib, contract, pos, int(abs(ib_pos.position)), rules)
         if replaced is not None:
             renewed.append((pos, ib_pos, *replaced))
 
@@ -576,10 +584,52 @@ async def is_trading_day(ib: IB) -> bool:
     return True
 
 # ---------------------------------------------------------------------------
+# La estrategia del AFL, detrás de la interfaz de `strategy_api`
+# ---------------------------------------------------------------------------
+
+class MarketStructure:
+    """Systematic market structure (Critical Trading). Lee las funciones y parámetros de este módulo en cada llamada,
+    así que cambiar uno (o sustituirlo en un test) cambia la estrategia sin tocar esta clase."""
+
+    name = "market_structure"
+    exit_history_duration = EXIT_HISTORY_DURATION
+    reject_reasons = REJECT_REASONS
+
+    @property
+    def max_positions(self) -> int:
+        return MAX_POSITIONS
+
+    @property
+    def position_size_pct(self) -> float:
+        return POSITION_SIZE_PCT_OF_EQUITY
+
+    @property
+    def history_duration(self) -> str:
+        return HISTORY_DURATION
+
+    def universe(self) -> list[str]:
+        return load_universe()
+
+    async def entries_allowed(self, ib) -> bool:
+        return await get_vix_percentile_ok(ib)
+
+    def entry_signal(self, bars, rejected: Counter | None = None) -> float | None:
+        return entry_signal(bars, rejected)
+
+    def rank(self, signals: list[Signal]) -> list[Signal]:
+        return rank_candidates(signals)
+
+    def exit_threshold(self, bars) -> float:
+        return exit_threshold(bars)
+
+
+# ---------------------------------------------------------------------------
 # Ejecución diaria (pensada para correr por la mañana, antes de la apertura)
 # ---------------------------------------------------------------------------
 
-async def run_once(ib: IB, universe=None):
+async def run_once(ib: IB, universe=None, rules: Strategy | None = None):
+    """El motor: el mismo para cualquier estrategia. Sin `rules`, la del AFL."""
+    strat: Strategy = rules or MarketStructure()
     logger.info("=== Ejecución diaria iniciada (antes de la apertura) ===")
     assert_session_is_demo(ib)  # segunda barrera: también si se llama a run_once sin pasar por bot.py
     init_db()
@@ -590,27 +640,29 @@ async def run_once(ib: IB, universe=None):
         return
 
     # 1) Posiciones ya abiertas: limpiar tracking obsoleto y llevar el take profit al umbral de hoy
-    await sync_positions(ib)
+    await sync_positions(ib, strat)
 
-    # 2) Filtro de VIX (percentil) para decidir si hoy se permiten entradas nuevas
-    vix_ok = await get_vix_percentile_ok(ib)
+    # 2) Filtro de régimen (el percentil del VIX en el AFL) para decidir si hoy se permiten entradas nuevas
+    vix_ok = await strat.entries_allowed(ib)
 
     # 3) Cribado del universo: las señales mejor clasificadas mandan su bracket (MOO + stop) para hoy
     positions = load_positions()
-    slots = MAX_POSITIONS - len(positions)
+    slots = strat.max_positions - len(positions)
     if slots <= 0 or not vix_ok:
         logger.info("Sin entradas nuevas hoy: %d huecos libres, VIX %s", slots, "permite" if vix_ok else "bloquea")
         logger.info("=== Ejecución diaria terminada ===")
         return
 
     held = {p["con_id"] for p in positions}
-    signals = [s for s in await scan_candidates(ib, universe or load_universe()) if s[0].conId not in held]
-    for contract, bars, stop_distance in rank_candidates(signals)[:slots]:
+    candidates = await scan_candidates(ib, universe or strat.universe(), strat)
+    signals = [s for s in candidates if s.contract.conId not in held]
+    for contract, bars, stop_distance in strat.rank(signals)[:slots]:
         entry = {"con_id": contract.conId, "symbol": contract.symbol, "exchange": contract.exchange or "SMART",
                  "currency": contract.currency}
         try:
             emit("signal.entry", symbol=contract.symbol, close=bars[-1].close, stop_distance=stop_distance)
-            await submit_entry_bracket(ib, contract, entry, stop_distance, bars[-1].close, exit_threshold(bars))
+            await submit_entry_bracket(ib, contract, entry, stop_distance, bars[-1].close, strat.exit_threshold(bars),
+                                       strat.position_size_pct)
         except Exception:
             emit("strategy.entry_error", level=logging.ERROR, exc_info=True, symbol=contract.symbol)
             logger.exception("Error enviando la entrada de %s", contract.symbol)

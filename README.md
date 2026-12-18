@@ -57,7 +57,8 @@ sequenceDiagram
 | Module | Role |
 | --- | --- |
 | `src/bot.py` | Entry point: connects, applies the demo guard, runs the strategy and writes the daily summary |
-| `src/strategy.py` | Signals, ranking, orders and the SQLite state of open positions |
+| `src/strategy.py` | The engine (orders, exits, SQLite state of open positions) and `MarketStructure`, the AFL's rules |
+| `src/strategy_api.py` | The `Strategy` interface: universe, regime filter, entry signal, ranking, exit level and sizing |
 | `src/sp500.txt` | The trading universe, in IB symbol format |
 | `src/demo_guard.py` | Fail-closed allowlist of hosts, ports and paper accounts |
 | `src/ib_observer.py` | Wraps the IB client to log orders, fills, errors and latencies |
@@ -89,6 +90,8 @@ venv/bin/ruff check .     # lint
 venv/bin/mypy             # types
 venv/bin/pytest           # tests, including a golden backtest fingerprint
 ```
+
+To try another strategy, write a class that meets `strategy_api.Strategy` and pass it as `rules=` to `strategy.run_once` or `backtest.run_backtest`. It shares the current execution model: long only, market-on-open entry, a fixed-distance stop and a limit sell activated in the last minute.
 
 `tests/test_strategy_characterization.py` pins the strategy's behaviour, so any change to its rules shows up as a failing test.
 

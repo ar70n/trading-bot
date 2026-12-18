@@ -45,12 +45,15 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from ib_async import BarData
 
 import strategy
+
+if TYPE_CHECKING:
+    from strategy_api import Strategy
 
 INITIAL_EQUITY = 10_000.0  # igual que InitialEquity en docs/strategy.txt
 TIMEZONE = "US/Eastern"
@@ -459,7 +462,12 @@ def _max_drawdown(curve: list[float]) -> float:
 
 
 async def _run(
-    market: dict[str, list[BarData]], warmup: int, equity: float, costs: Costs | None, membership: Membership | None
+    market: dict[str, list[BarData]],
+    warmup: int,
+    equity: float,
+    costs: Costs | None,
+    membership: Membership | None,
+    rules: Strategy | None,
 ) -> BacktestResult:
     sim: Any = SimIB(market, equity, costs, membership)
     curve: list[float] = []
@@ -468,7 +476,7 @@ async def _run(
     invested: list[float] = []
     for index in range(warmup, len(sim.calendar)):
         sim.today_index = index
-        await strategy.run_once(sim, universe=sim.universe())
+        await strategy.run_once(sim, universe=sim.universe(), rules=rules)
         sim.simulate_session()
         curve.append(sim.mark_to_market())  # con el cierre de ayer: es la que fija la huella
         dates.append(sim.today.isoformat())
@@ -497,8 +505,10 @@ def run_backtest(
     equity: float = INITIAL_EQUITY,
     costs: Costs | None = None,
     membership: Membership | None = None,
+    rules: Strategy | None = None,
 ) -> BacktestResult:
-    """Usa siempre una base de datos temporal: nunca lee ni escribe trading_state.db."""
+    """Usa siempre una base de datos temporal: nunca lee ni escribe trading_state.db. Sin `rules`, la estrategia del
+    AFL; con otra, el mismo motor y el mismo simulador evalúan esa."""
     original_db, original_delay = strategy.DB_PATH, strategy.STOP_CHECK_DELAY_S
     previous_disable = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
@@ -506,7 +516,7 @@ def run_backtest(
         with tempfile.TemporaryDirectory(prefix="backtest-") as tmp:
             strategy.DB_PATH = str(Path(tmp) / "state.db")
             strategy.STOP_CHECK_DELAY_S = 0  # el broker simulado responde al instante
-            return asyncio.run(_run(market, warmup, equity, costs, membership))
+            return asyncio.run(_run(market, warmup, equity, costs, membership, rules))
     finally:
         strategy.DB_PATH, strategy.STOP_CHECK_DELAY_S = original_db, original_delay
         logging.disable(previous_disable)
