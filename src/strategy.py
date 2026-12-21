@@ -65,9 +65,7 @@ REJECT_REASONS = ("sin_datos", "historico_corto", "sin_ruptura", "sin_nivel", "m
 EXIT_HISTORY_DURATION = "5 D"  # basta para los 2 últimos cierres del take profit
 
 VIX_LOOKBACK_DAYS = 100
-# TEMPORAL, decisión del usuario del 25/11/2026: con 100 el filtro deja entrar siempre, para probar en demo ciclos
-# completos de compra y venta. El AFL usa 85: se vuelve a 85 revirtiendo el commit que introdujo esta línea.
-VIX_PERCENTILE_MAX = 100
+VIX_PERCENTILE_MAX = 85
 
 
 # ---------------------------------------------------------------------------

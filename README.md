@@ -20,7 +20,7 @@ flowchart TD
     V -- yes --> R["Rank by 1 / historical volatility<br/>fill up to 10 positions, 20 % of equity each"]
     R --> E[Market-on-open buy]
     E --> P((Open position))
-    P --> S["Stop loss<br/>entry − 2·ATR(20)"]
+    P --> S["Stop loss<br/>signal close − 3·ATR(20)"]
     P --> X["Take profit at the highest<br/>of the previous 2 closes"]
 ```
 

@@ -15,12 +15,8 @@ from backtest import Costs, SimIB, load_csv_market, load_membership, run_backtes
 
 # Si cambia, ha cambiado el comportamiento de la estrategia o del simulador: no actualizar sin explicar por qué.
 GOLDEN_SEED, GOLDEN_SYMBOLS, GOLDEN_DAYS = 42, 30, 800
-# Filtro VIX desactivado temporalmente desde el 25/11 (VIX_PERCENTILE_MAX = 100).
-# 11/12/2026, decisiones del usuario: venta al cierre del AFL (take profit a las 15:59 ET; huella cfebae3dcb510157)
-# y stop a 3 × ATR en vez de 2 ×. Antes, 070a05ddff2a036e.
-# 13/12/2026: el grupo de salida se rehace cada mañana (b1000fd7186124f8 antes). Las mismas 102 operaciones y la
-# misma curva de capital: solo cambia el orden de las salidas de un mismo día, que siguen el id de la orden.
-GOLDEN_FINGERPRINT = "48949364d6b41543"
+# 21/12/2026, decisión del usuario: el filtro VIX vuelve al 85 del AFL (48949364d6b41543 antes, con 100).
+GOLDEN_FINGERPRINT = "b78a6d2f54993a38"
 
 
 @pytest.fixture(scope="module")

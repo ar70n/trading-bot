@@ -34,7 +34,7 @@ def test_parameters_are_pinned():
     assert (strategy.HH_LOOKBACK_DAYS, strategy.ATR_PERIOD, strategy.ATR_MULTIPLIER) == (63, 20, 2)
     assert strategy.STOP_ATR_MULTIPLIER == 3  # decisión del usuario del 11/12/2026; el AFL usa 2
     assert (strategy.BREAKOUT_WINDOW_DAYS, strategy.HV_LOOKBACK_DAYS) == (10, 252)
-    assert (strategy.VIX_LOOKBACK_DAYS, strategy.VIX_PERCENTILE_MAX) == (100, 100)  # temporal desde el 25/11; AFL: 85
+    assert (strategy.VIX_LOOKBACK_DAYS, strategy.VIX_PERCENTILE_MAX) == (100, 85)
     assert len(strategy.load_universe()) == 501 and "BRK B" in strategy.load_universe()
 
 
@@ -79,8 +79,7 @@ def test_new_breakout_recomputes_buy_level():
     assert strategy.entry_signal(_signal_bars(BREAKOUT, HOLD, second, hold, pullback)) is not None
 
 
-async def test_vix_filter_threshold(ib, monkeypatch):
-    monkeypatch.setattr(strategy, "VIX_PERCENTILE_MAX", 85)  # el umbral del AFL, mientras dure la prueba sin filtro
+async def test_vix_filter_threshold(ib):
     ib.reqHistoricalDataAsync.return_value = [bar(v, v, v, v) for v in range(1, 101)]
     assert await strategy.get_vix_percentile_ok(ib) is False  # el último es el máximo: percentil 100
 
