@@ -30,9 +30,9 @@ from zoneinfo import ZoneInfo
 
 from ib_async import IB, Index, MarketOrder, Order, OrderStatus, Stock, StopOrder, TimeCondition
 
+from acciones.strategy_api import Signal, Strategy
 from demo_guard import assert_session_is_demo
 from events import emit
-from strategy_api import Signal, Strategy
 
 logger = logging.getLogger("strategy")
 
@@ -563,8 +563,9 @@ async def sync_positions(ib: IB, rules: Strategy | None = None):
 
 async def is_trading_day(ib: IB) -> bool:
     """Comprueba si hoy hay sesión abierta usando el calendario de negociación
-    de IB (tradingHours), para no operar en festivos que el cron por sí solo
-    no puede conocer."""
+    de IB, para no operar en festivos que el cron por sí solo no puede conocer.
+    liquidHours y no tradingHours: este trae la sesión nocturna, que empieza la
+    víspera, y un festivo en lunes saldría abierto."""
     reference = Stock("SPY", "SMART", "USD")
     details = await ib.reqContractDetailsAsync(reference)
     if not details:
@@ -574,11 +575,11 @@ async def is_trading_day(ib: IB) -> bool:
     tz = ZoneInfo(details[0].timeZoneId)
     today_str = datetime.now(tz).strftime("%Y%m%d")
 
-    for session in details[0].tradingHours.split(";"):
+    for session in details[0].liquidHours.split(";"):
         if session.startswith(today_str):
             return "CLOSED" not in session
 
-    logger.warning("No se encontró la sesión de hoy (%s) en tradingHours; se asume mercado abierto", today_str)
+    logger.warning("No se encontró la sesión de hoy (%s) en liquidHours; se asume mercado abierto", today_str)
     return True
 
 # ---------------------------------------------------------------------------

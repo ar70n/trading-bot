@@ -11,10 +11,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import strategy
-from backtest import run_backtest, synthetic_market
+from acciones import strategy
+from acciones.backtest import run_backtest, synthetic_market
+from acciones.strategy_api import Signal, Strategy
 from ib_mocks import bar, flat_bars
-from strategy_api import Signal, Strategy
 
 
 class RedDay:
@@ -58,7 +58,7 @@ GREEN = bar(48, 51, 47, 50)
 def _open_market(ib):
     today = datetime.now(ZoneInfo("US/Eastern")).strftime("%Y%m%d")
     ib.reqContractDetailsAsync.return_value = [
-        SimpleNamespace(timeZoneId="US/Eastern", tradingHours=f"{today}:0930-1600")
+        SimpleNamespace(timeZoneId="US/Eastern", liquidHours=f"{today}:0930-1600")
     ]
 
 

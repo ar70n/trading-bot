@@ -9,9 +9,8 @@ from types import SimpleNamespace
 import pytest
 from ib_async import Order, TimeCondition
 
-import backtest
-import strategy
-from backtest import Costs, SimIB, load_csv_market, load_membership, run_backtest, synthetic_market
+from acciones import backtest, strategy
+from acciones.backtest import Costs, SimIB, load_csv_market, load_membership, run_backtest, synthetic_market
 
 # Si cambia, ha cambiado el comportamiento de la estrategia o del simulador: no actualizar sin explicar por qué.
 GOLDEN_SEED, GOLDEN_SYMBOLS, GOLDEN_DAYS = 42, 30, 800

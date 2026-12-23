@@ -4,6 +4,7 @@ Política: lista de permitidos y fallo cerrado. No hay variable de entorno ni op
 - Antes de conectar: solo host local y puertos de paper.
 - Tras conectar: IB debe informar de al menos una cuenta y todas deben ser demo (prefijo D: DU..., DF...).
   El identificador de cuenta es la prueba decisiva, porque el puerto del Gateway es configurable.
+- cTrader: solo el servidor de demo, y el propio servidor debe decir que la cuenta elegida no es real.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from typing import Any
 
 DEMO_PORTS = frozenset({4002, 7497})  # paper: IB Gateway y TWS
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+CTRADER_DEMO_HOST = "demo.ctraderapi.com"
 DEMO_ACCOUNT = re.compile(r"^D[A-Z]*\d+$")
 
 
@@ -47,3 +49,12 @@ def assert_order_is_demo(order: Any) -> None:
     account = getattr(order, "account", "")
     if account and not DEMO_ACCOUNT.match(account):
         raise NotDemoAccountError("Orden dirigida a una cuenta que no es demo")
+
+
+def assert_demo_ctrader(host: str, accounts: Iterable[dict[str, Any]], account_id: int) -> None:
+    """`accounts` es la lista que devuelve el servidor para el token. Sin `isLive: false` explícito, no se opera."""
+    if host != CTRADER_DEMO_HOST:
+        raise NotDemoAccountError(f"Servidor de cTrader no permitido: {host}")
+    chosen = [a for a in accounts if int(a["ctidTraderAccountId"]) == account_id]
+    if len(chosen) != 1 or chosen[0].get("isLive") is not False:
+        raise NotDemoAccountError("cTrader no confirma que la cuenta elegida sea demo")

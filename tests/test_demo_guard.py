@@ -5,8 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import bot
-import strategy
+from acciones import bot, strategy
 from demo_guard import (
     DEMO_PORTS,
     NotDemoAccountError,

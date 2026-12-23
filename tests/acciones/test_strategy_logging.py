@@ -6,10 +6,10 @@ import logging
 from collections import Counter
 
 import pytest
-
-import strategy
-from ib_mocks import bar, flat_bars
 from test_strategy_characterization import BREAKOUT, HOLD, PULLBACK_RED, _signal_bars
+
+from acciones import strategy
+from ib_mocks import bar, flat_bars
 
 
 @pytest.mark.parametrize("values,equity", [(None, "100000.0 USD"), ([], None)], ids=["cached", "missing"])

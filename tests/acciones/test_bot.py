@@ -5,7 +5,7 @@ import logging
 
 import pytest
 
-import bot
+from acciones import bot
 from ib_mocks import make_mock_ib
 
 

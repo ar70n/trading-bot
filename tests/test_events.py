@@ -10,9 +10,9 @@ from types import SimpleNamespace
 import pytest
 from ib_async import Order
 
+from brokers.ib_observer import ObservedIB, reconcile_at_startup
 from events import emit, emit_daily_summary, mask_account, setup_logging, timed
 from ib_mocks import make_mock_ib
-from ib_observer import ObservedIB, reconcile_at_startup
 
 
 @pytest.fixture

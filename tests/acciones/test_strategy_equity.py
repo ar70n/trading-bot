@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import strategy
+from acciones import strategy
 from ib_mocks import make_mock_ib
 
 

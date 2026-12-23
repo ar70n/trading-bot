@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import strategy
+from acciones import strategy
 from ib_mocks import bar, flat_bars
 
 
@@ -96,7 +96,9 @@ async def test_vix_filter_threshold(ib):
 )
 async def test_trading_day_from_calendar(ib, suffix, expected):
     today = datetime.now(ZoneInfo("US/Eastern")).strftime("%Y%m%d")
-    details = SimpleNamespace(timeZoneId="US/Eastern", tradingHours=f"{today}:{suffix};20000101:CLOSED")
+    # tradingHours trae la sesión nocturna que empieza hoy a las 21:00 también en un festivo: no se lee.
+    details = SimpleNamespace(timeZoneId="US/Eastern", tradingHours=f"{today}:2100-20000101:2000",
+                              liquidHours=f"{today}:{suffix};20000101:CLOSED")
     ib.reqContractDetailsAsync.return_value = [details]
     assert await strategy.is_trading_day(ib) is expected
 
@@ -182,7 +184,7 @@ async def test_sync_clears_tracking_when_no_position(ib):
 async def test_run_once_does_nothing_on_holiday(ib):
     today = datetime.now(ZoneInfo("US/Eastern")).strftime("%Y%m%d")
     ib.reqContractDetailsAsync.return_value = [
-        SimpleNamespace(timeZoneId="US/Eastern", tradingHours=f"{today}:CLOSED")
+        SimpleNamespace(timeZoneId="US/Eastern", liquidHours=f"{today}:CLOSED")
     ]
     await strategy.run_once(ib, universe=["AAA"])
     ib.qualifyContractsAsync.assert_not_called()
@@ -192,7 +194,7 @@ async def test_run_once_does_nothing_on_holiday(ib):
 def _open_market(ib):
     today = datetime.now(ZoneInfo("US/Eastern")).strftime("%Y%m%d")
     ib.reqContractDetailsAsync.return_value = [
-        SimpleNamespace(timeZoneId="US/Eastern", tradingHours=f"{today}:0930-1600")
+        SimpleNamespace(timeZoneId="US/Eastern", liquidHours=f"{today}:0930-1600")
     ]
 
 

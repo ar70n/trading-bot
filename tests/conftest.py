@@ -30,7 +30,7 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def isolated_db(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
-    import strategy
+    from acciones import strategy
 
     path = tmp_path / "state.db"
     monkeypatch.setattr(strategy, "DB_PATH", str(path))
