@@ -29,6 +29,7 @@ TOKEN_URL = "https://openapi.ctrader.com/apps/token"
 RENEW_BEFORE_S = 10 * 86400
 HEARTBEAT_S = 10
 TIMEOUT_S = 15
+HISTORY_GAP_S = 0.25  # cTrader corta a partir de 5 peticiones de histórico por segundo
 PRICE_SCALE = 100_000
 CENTS = 100  # el volumen va en centésimas de unidad
 
@@ -212,6 +213,7 @@ class Broker:
         self.step = int(details["stepVolume"]) // CENTS
         self.minimum = int(details["minVolume"]) // CENTS
         self.conversion_fee_pct = int(details.get("pnlConversionFeeRate", 0)) / 100
+        self._last_bars = 0.0
         self.quote: Quote | None = None
         self.eurusd: float | None = None
         self._prices: dict[int, dict[str, float]] = {self._symbol: {}, self._euro: {}}
@@ -248,6 +250,8 @@ class Broker:
 
     def bars(self, start: datetime, end: datetime) -> list[Bar]:
         """Velas de un minuto del precio de venta (bid), de `start` a `end` sin incluirlo."""
+        time.sleep(max(0.0, self._last_bars + HISTORY_GAP_S - time.monotonic()))
+        self._last_bars = time.monotonic()
         answer = self._ask(TRENDBARS, symbolId=self._symbol, period=M1, fromTimestamp=_millis(start),
                            toTimestamp=_millis(end))
         bars = [Bar(_when(int(b["utcTimestampInMinutes"]) * 60_000), (int(b["low"]) + int(b.get("deltaHigh", 0)))

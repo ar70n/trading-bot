@@ -148,6 +148,21 @@ def test_bars_positions_and_deals(server, broker):
     assert (closed.side, closed.balance) == (1, 1008.12)
 
 
+def test_history_requests_are_spaced(server, broker, monkeypatch):
+    server.answers[2137] = (2138, {})
+    clock, slept = [100.0], []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(ctrader.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ctrader.time, "sleep", sleep)
+    for _ in range(3):  # sin espacio, cTrader responde BLOCKED_PAYLOAD_TYPE
+        broker.bars(NOW, NOW)
+    assert slept == [0.0, ctrader.HISTORY_GAP_S, ctrader.HISTORY_GAP_S]
+
+
 def test_unknown_enum_format_fails_instead_of_guessing(server, broker):
     server.answers[2124] = (2125, {"position": [{"positionId": 9, "positionStatus": "POSITION_STATUS_OPEN", "price": 1,
                                                 "tradeData": {"label": "bot", "volume": 1, "tradeSide": "BUY"}}]})

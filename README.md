@@ -6,7 +6,7 @@ Systematic trading strategies run on **demo accounts only**. Each strategy has i
 | --- | --- | --- | --- |
 | [S&P 500 market structure](#sp-500-market-structure) | `src/acciones/` | Interactive Brokers, via [`ib_async`](https://github.com/ib-api-reloaded/ib_async) | Runs once a day in paper trading |
 | [Bitcoin trend](#bitcoin-trend) | `src/bitcoin/` | None: simulated on public Bitvavo prices | Simulated daily, sends no orders |
-| [USD/JPY overnight breakout](#usdjpy-overnight-breakout) | `src/dolar_yen/` | cTrader demo account | Written and tested, not running yet |
+| [USD/JPY overnight breakout](#usdjpy-overnight-breakout) | `src/dolar_yen/` | cTrader demo account | Runs overnight on a demo account |
 
 > [!IMPORTANT]
 > Demo account only. `src/demo_guard.py` refuses any host, port or account that is not a known demo, and it cannot be disabled.
