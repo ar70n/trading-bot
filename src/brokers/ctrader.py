@@ -73,6 +73,8 @@ class Position:
     units: int
     entry: float
     stop: float | None
+    opened: datetime | None = None
+    swap: float = 0.0  # financiación acumulada, en la divisa de la cuenta
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,9 @@ class Deal:
     price: float
     comment: str
     balance: float | None  # saldo tras el cierre; None en una apertura
+    gross: float = 0.0  # en un cierre, ganancia sin costes, financiación y comisión, en la divisa de la cuenta
+    swap: float = 0.0
+    commission: float = 0.0
 
 
 def request_token(**params: str) -> dict[str, Any]:
@@ -199,10 +204,15 @@ def _millis(when: datetime) -> int:
 
 
 class Broker:
-    """Lo que necesita una estrategia de un solo par, en unidades y precios normales."""
+    """Lo que necesita una estrategia de un solo símbolo, en unidades y precios normales.
 
-    def __init__(self, symbol: str, label: str, connection: Connection, credentials: dict[str, Any]) -> None:
-        self._link, self._label = connection, label
+    `unit` son las centésimas que forman una unidad. Con 1, las unidades son centésimas: hace falta en los índices, que
+    se negocian en fracciones.
+    """
+
+    def __init__(self, symbol: str, label: str, connection: Connection, credentials: dict[str, Any],
+                 unit: int = CENTS) -> None:
+        self._link, self._label, self._unit = connection, label, unit
         accounts = list_accounts(connection, credentials)
         assert_demo_ctrader(CTRADER_DEMO_HOST, accounts, credentials["account_id"])
         self._account = {"ctidTraderAccountId": credentials["account_id"]}
@@ -210,8 +220,8 @@ class Broker:
         ids = {s["symbolName"]: int(s["symbolId"]) for s in self._ask(SYMBOLS)["symbol"] if "symbolName" in s}
         self._symbol, self._euro = ids[symbol], ids["EURUSD"]
         details = self._ask(SYMBOL, symbolId=[self._symbol])["symbol"][0]
-        self.step = int(details["stepVolume"]) // CENTS
-        self.minimum = int(details["minVolume"]) // CENTS
+        self.step = int(details["stepVolume"]) // unit
+        self.minimum = int(details["minVolume"]) // unit
         self.conversion_fee_pct = int(details.get("pnlConversionFeeRate", 0)) / 100
         self._last_bars = 0.0
         self.quote: Quote | None = None
@@ -268,25 +278,28 @@ class Broker:
                 yield item
 
     def positions(self) -> list[Position]:
-        return [Position(int(p["positionId"]), _side(p["tradeData"]), int(p["tradeData"]["volume"]) // CENTS,
-                         float(p["price"]), p.get("stopLoss"))
+        return [Position(int(p["positionId"]), _side(p["tradeData"]), int(p["tradeData"]["volume"]) // self._unit,
+                         float(p["price"]), p.get("stopLoss"),
+                         _when(p["tradeData"]["openTimestamp"]) if "openTimestamp" in p["tradeData"] else None,
+                         int(p.get("swap", 0)) / 10 ** int(p.get("moneyDigits", 2)))
                 for p in self._reconcile("position") if _code(p["positionStatus"]) == OPEN]
 
     def orders(self) -> list[int]:
         return [int(o["orderId"]) for o in self._reconcile("order") if _code(o["orderType"]) == STOP]
 
     def _order(self, side: int, units: int, comment: str, **extra: Any) -> None:
-        self._ask(NEW_ORDER, symbolId=self._symbol, tradeSide=BUY if side > 0 else SELL, volume=units * CENTS,
+        self._ask(NEW_ORDER, symbolId=self._symbol, tradeSide=BUY if side > 0 else SELL, volume=units * self._unit,
                   label=self._label, comment=comment, **extra)
 
     def stop_order(self, side: int, units: int, price: float, stop: float, expires: datetime) -> None:
         self._order(side, units, f"{price:.3f}", orderType=STOP, stopPrice=price, stopLoss=stop,
                     timeInForce=GOOD_TILL_DATE, expirationTimestamp=_millis(expires))
 
-    def market_order(self, side: int, units: int, price: float, stop: float) -> None:
+    def market_order(self, side: int, units: int, price: float, stop: float | None) -> None:
         """A mercado solo se admite un stop relativo; quien llama lo lleva después a su precio con `set_stop`."""
-        self._order(side, units, f"{price:.3f}", orderType=MARKET,
-                    relativeStopLoss=round(abs(price - stop) * 1000) * PRICE_SCALE // 1000)
+        protection = {} if stop is None else {
+            "relativeStopLoss": round(abs(price - stop) * 1000) * PRICE_SCALE // 1000}
+        self._order(side, units, f"{price:.3f}", orderType=MARKET, **protection)
 
     def set_stop(self, position: Position, stop: float) -> None:
         self._ask(AMEND_STOP, positionId=position.id, stopLoss=stop)
@@ -295,7 +308,7 @@ class Broker:
         self._ask(CANCEL_ORDER, orderId=order)
 
     def close_position(self, position: Position) -> None:
-        self._ask(CLOSE_POSITION, positionId=position.id, volume=position.units * CENTS)
+        self._ask(CLOSE_POSITION, positionId=position.id, volume=position.units * self._unit)
 
     def deals(self, since: datetime) -> list[Deal]:
         """Ejecuciones de este par desde `since`, en orden."""
@@ -305,11 +318,13 @@ class Broker:
             if int(deal["symbolId"]) != self._symbol or _code(deal["dealStatus"]) not in FILLED_DEALS:
                 continue
             closing = deal.get("closePositionDetail")
-            digits = 10 ** int((closing or {}).get("moneyDigits", 2))
+            detail = closing or {}
+            digits = 10 ** int(detail.get("moneyDigits", 2))
             found.append(Deal(int(deal["positionId"]), _when(deal["executionTimestamp"]),
-                              _side(deal), int(deal["filledVolume"]) // CENTS,
+                              _side(deal), int(deal["filledVolume"]) // self._unit,
                               float(deal["executionPrice"]), deal.get("comment", ""),
-                              int(closing["balance"]) / digits if closing else None))
+                              int(closing["balance"]) / digits if closing else None,
+                              *(int(detail.get(key, 0)) / digits for key in ("grossProfit", "swap", "commission"))))
         return sorted(found, key=lambda deal: deal.time)
 
 

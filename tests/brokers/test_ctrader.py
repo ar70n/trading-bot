@@ -148,6 +148,32 @@ def test_bars_positions_and_deals(server, broker):
     assert (closed.side, closed.balance) == (1, 1008.12)
 
 
+def test_index_in_hundredths(server):
+    """Con `unit=1`, 0,1 índices son 10 unidades: con la unidad normal, el mínimo sería cero."""
+    server.answers[2114][1]["symbol"].append({"symbolId": 13, "symbolName": "US500"})
+    server.answers[2116] = (2117, {"symbol": [{"stepVolume": 10, "minVolume": 10}]})
+    broker = Broker("US500", "bot", Connection(), ACCESS, unit=1)
+    assert (broker.step, broker.minimum) == (10, 10)
+    broker.market_order(1, 10, 7600.5, None)
+    order = server.sent[-1]["payload"]
+    assert (order["volume"], order["orderType"]) == (10, 1) and "relativeStopLoss" not in order
+    server.answers[2124] = (2125, {"position": [
+        {"positionId": 9, "positionStatus": 1, "price": 7600.7, "swap": "-123", "moneyDigits": 2,
+         "tradeData": {"label": "bot", "volume": 10, "tradeSide": 1, "openTimestamp": 1000}}]})
+    [position] = broker.positions()
+    assert (position.units, position.stop, position.swap) == (10, None, -1.23)
+    assert position.opened == datetime(1970, 1, 1, 0, 0, 1, tzinfo=UTC)
+    server.answers[2111] = (2126, {"executionType": 2})
+    broker.close_position(position)
+    assert server.sent[-1]["payload"]["volume"] == 10
+    server.answers[2133] = (2134, {"deal": [
+        {"symbolId": 13, "positionId": 9, "dealStatus": 2, "filledVolume": 10, "executionTimestamp": 2000,
+         "tradeSide": 2, "executionPrice": 7650.0, "closePositionDetail": {
+             "balance": 100326, "grossProfit": 449, "swap": -123, "commission": 0, "moneyDigits": 2}}]})
+    [deal] = broker.deals(NOW)
+    assert (deal.units, deal.balance, deal.gross, deal.swap, deal.commission) == (10, 1003.26, 4.49, -1.23, 0.0)
+
+
 def test_history_requests_are_spaced(server, broker, monkeypatch):
     server.answers[2137] = (2138, {})
     clock, slept = [100.0], []

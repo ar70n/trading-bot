@@ -49,6 +49,7 @@ class Trade:
     euros: float  # positivo, compra; negativo, venta
     price: float
     cost: float
+    asset: str = ""
 
 
 @dataclass

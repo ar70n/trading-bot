@@ -489,3 +489,14 @@ async def test_untracked_long_raises_alarm(ib, monkeypatch):
 
     assert [e for e, _ in events] == ["position.untracked_long"]
     assert ib.placed == []
+
+
+async def test_positions_of_the_gold_bitcoin_rotation_are_not_an_alarm(ib, monkeypatch):
+    events = _capture_events(monkeypatch)
+    position = _long()
+    position.contract.conId = strategy.ROTATION_CON_IDS["oro"]
+    ib.reqPositionsAsync.return_value = [position]
+
+    await strategy.sync_positions(ib)
+
+    assert events == [] and ib.placed == []

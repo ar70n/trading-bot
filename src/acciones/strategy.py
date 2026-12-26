@@ -33,6 +33,7 @@ from ib_async import IB, Index, MarketOrder, Order, OrderStatus, Stock, StopOrde
 from acciones.strategy_api import Signal, Strategy
 from demo_guard import assert_session_is_demo
 from events import emit
+from oro_bitcoin.rotacion import CON_IDS as ROTATION_CON_IDS
 
 logger = logging.getLogger("strategy")
 
@@ -512,9 +513,10 @@ async def sync_positions(ib: IB, rules: Strategy | None = None):
     live_orders = {trade.order.orderId: trade.order for trade in ib.openTrades()}
 
     # Una posición larga que el bot no sigue no tiene quien la proteja ni la cierre.
-    tracked_ids = {pos["con_id"] for pos in tracked}
+    # Las del oro y el bitcoin las lleva src/rotacion.py en la misma cuenta demo.
+    known_ids = {pos["con_id"] for pos in tracked} | set(ROTATION_CON_IDS.values())
     for con_id, p in sorted(ib_positions.items()):
-        if p.position > 0 and con_id not in tracked_ids:
+        if p.position > 0 and con_id not in known_ids:
             emit("position.untracked_long", level=logging.CRITICAL, con_id=con_id,
                  symbol=p.contract.symbol, qty=p.position)
 
