@@ -44,7 +44,7 @@ def test_weekly_uses_the_last_known_price_and_never_the_future():
 
 
 def test_target_weights_match_the_backtest():
-    # Cifras calculadas con `objetivo` de backtest-04-05/rot.py y estos mismos precios.
+    # Cifras calculadas con `objetivo` de pruebas/2026-12-25-fichas-04-05/rot.py y estos mismos precios.
     weights = rotacion.target_weights(GOLD, BITCOIN)
     assert weights["oro"] == pytest.approx(0.0000000000) and weights["bitcoin"] == pytest.approx(0.2269143743)
     falling = [200 - p for p in GOLD]
