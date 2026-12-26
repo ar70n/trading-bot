@@ -52,6 +52,7 @@ MAX_QUOTE_AGE = timedelta(minutes=1)
 FILL_WAIT = timedelta(seconds=15)
 LATE_EXIT = timedelta(minutes=5)
 EXIT_TRIES = timedelta(minutes=9)  # después sigue el proceso siguiente de cron
+CLOCK_MARGIN = timedelta(minutes=1)  # el reloj del bróker puede ir algo por detrás del nuestro
 LOOKBACK = timedelta(days=6)  # cTrader da como mucho una semana de ejecuciones por petición
 RETRY_S = 20
 GONE = ("POSITION_NOT_FOUND", "POSITION_NOT_OPEN")  # el stop acaba de saltar
@@ -137,8 +138,9 @@ class Trade:
             self._exit()
         self.save(self.state)
 
-    def _opening(self, since: datetime) -> Deal | None:
+    def _opening(self) -> Deal | None:
         """La compra de este gotobi, según las ejecuciones del servidor."""
+        since = max(entry_time(self.day) - CLOCK_MARGIN, self.broker.now() - LOOKBACK)
         return next((deal for deal in self.broker.deals(since) if deal.balance is None), None)
 
     def _critical(self, event: str, text: str) -> None:
@@ -151,7 +153,7 @@ class Trade:
         entry = entry_time(self.day)
         while self.broker.wait(entry) is not None:
             pass
-        if self._opening(entry) or self._buy(entry + ENTRY_MARGIN):
+        if self._opening() or self._buy(entry + ENTRY_MARGIN):
             self._confirm()
         self.state.entered = True
 
@@ -188,9 +190,8 @@ class Trade:
 
     def _confirm(self) -> None:
         """Comprueba que la compra consta y que lleva su stop."""
-        entry = entry_time(self.day)
-        self._until(lambda: self._opening(entry) is not None, "la compra no consta")
-        deal, state = self._opening(entry), self.state
+        self._until(lambda: self._opening() is not None, "la compra no consta")
+        deal, state = self._opening(), self.state
         assert deal is not None
         state.open, state.position, state.units, state.entry_price = True, deal.position, deal.units, deal.price
         self.save(state)
@@ -221,7 +222,7 @@ class Trade:
         while self.broker.wait(exit_at) is not None:
             pass
         if self.state.position is None:  # la compra salió y el proceso se cortó antes de verla
-            if deal := self._opening(max(entry_time(self.day), self.broker.now() - LOOKBACK)):
+            if deal := self._opening():
                 self.state.position, self.state.entry_price = deal.position, deal.price
         if positions := self.broker.positions():
             self._sell(positions, late=self.broker.now() - exit_at > LATE_EXIT)
