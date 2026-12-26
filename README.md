@@ -1,6 +1,6 @@
 # Trading Bot
 
-A Python bot that tests systematic trading strategies with **demo money only**. Four strategies are on trial across bitcoin, currencies, gold and the S&P 500. A fifth, for individual stocks, has been retired.
+A Python bot that tests systematic trading strategies with **demo money only**. Five strategies are on trial across bitcoin, currencies, gold and the S&P 500. A sixth, for individual stocks, has been retired.
 
 Each idea is backtested with costs before it gets a demo. The demo then shows whether live prices and real order handling match the backtest. Results are charted on [my website](https://ar70n.github.io).
 
@@ -15,6 +15,7 @@ Each idea is backtested with costs before it gets a demo. The demo then shows wh
 | [USD/JPY overnight breakout](#usdjpy-overnight-breakout) | Trades the break of a quiet Asian session | cTrader demo account | From 27 December 2026 |
 | [Gold/bitcoin rotation](#goldbitcoin-rotation) | Moves weekly to whichever has risen more, or to cash | Interactive Brokers paper account | From 28 December 2026 |
 | [S&P 500 weak closes](#sp-500-weak-closes) | Buys the index after a weak day and sells the recovery | cTrader demo account | From 28 December 2026 |
+| [EUR/JPY gotobi](#eurjpy-gotobi) | Buys euros the night before Japanese payment days | cTrader demo account | From 29 December 2026 |
 | [S&P 500 stocks](#sp-500-stocks-retired) | Buys pullbacks after a breakout | Interactive Brokers paper account | Stopped on 25 December 2026 |
 
 ### Bitcoin trend
@@ -53,6 +54,17 @@ The paper account is far larger than the capital being tested, so the bot keeps 
 
 It has no stop, target or time limit, on purpose: that is how it was tested. It shares the demo account with the USD/JPY bot, and each bot only sees the positions that carry its own label.
 
+### EUR/JPY gotobi
+
+Japanese companies settle many invoices on *gotobi* days: the 5th, 10th, 15th, 20th, 25th and 30th. They buy foreign currency for the Tokyo fixing at 9:55, which tends to weaken the yen in the hours before it.
+
+- **Days:** a date that is not a Japanese business day moves to the previous one. Those that land on a Monday are skipped, to avoid holding over the weekend.
+- **Entry:** a market buy at 15:55 UTC on the day before. It waits up to 15 minutes while the spread is above 3 pips.
+- **Exit:** a market sell at 00:55 UTC, the time of the fixing, or a 60-pip stop.
+- **Risk:** 1 % of its own capital per trade.
+
+It shares the cTrader account with two other bots, so it keeps its own capital, 1,000 € at the start, and updates it with the result of each of its trades.
+
 ### S&P 500 stocks (retired)
 
 An adaptation of Critical Trading's *Systematic market structure trading strategy*, ported from AmiBroker AFL. It was stopped because it loses money in the backtest once costs are included. The code stays, and its backtester still works on its own.
@@ -90,11 +102,12 @@ Each strategy has its own folder. `tests/` follows the same structure.
 | `src/dolar_yen/` | USD/JPY rules and overnight run |
 | `src/oro_bitcoin/` | Gold/bitcoin rules, ledger and daily run |
 | `src/cierres_debiles/` | S&P 500 weak closes and the New York trading calendar |
+| `src/gotobi/` | EUR/JPY gotobi and the Japanese holiday calendar |
 | `src/acciones/` | Retired stock strategy and its backtester |
 | `src/brokers/` | cTrader client, and logging for the Interactive Brokers client |
 | `src/demo_guard.py` | The demo guard |
 | `src/events.py` | JSON-lines logging with secrets redacted |
-| `src/usdjpy.py`, `src/rotacion.py`, `src/sp500.py`, `src/bot.py`, `src/backtest.py` | Launchers |
+| `src/usdjpy.py`, `src/rotacion.py`, `src/sp500.py`, `src/eurjpy.py`, `src/bot.py`, `src/backtest.py` | Launchers |
 
 ## Try it
 
@@ -114,7 +127,7 @@ venv/bin/python src/backtest.py --synthetic --seed 42
 ```
 
 > [!WARNING]
-> `src/usdjpy.py`, `src/rotacion.py`, `src/sp500.py` and `src/bot.py` send orders to the demo accounts. Do not run them just to try things out.
+> `src/usdjpy.py`, `src/rotacion.py`, `src/sp500.py`, `src/eurjpy.py` and `src/bot.py` send orders to the demo accounts. Do not run them just to try things out.
 
 ### Backtest with your own data
 
