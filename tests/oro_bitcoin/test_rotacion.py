@@ -9,6 +9,7 @@ from ib_async import BarData
 from demo_guard import NotDemoAccountError
 from oro_bitcoin import rotacion
 from oro_bitcoin.rotacion import CON_IDS, State
+from runtime import load_state, save_state
 
 MONDAY = datetime(2026, 12, 28, 10, 0, 5, tzinfo=UTC)
 HOURS = "20261228:0900-20261228:1730;20261229:CLOSED"
@@ -199,7 +200,7 @@ async def test_refuses_a_real_account(ib, monkeypatch):
 
 def test_state_survives_a_restart(tmp_path):
     path = tmp_path / "estado.json"
-    assert rotacion.load_state(path) == State()
+    assert load_state(State, path) == State()
     state = State("2026-12-23", "2026-12-28", 12.5, {"oro": 3, "bitcoin": 7}, ["e1"], "x")
-    rotacion.save_state(state, path)
-    assert rotacion.load_state(path) == state
+    save_state(state, path)
+    assert load_state(State, path) == state

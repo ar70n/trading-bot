@@ -1,4 +1,4 @@
-"""Estrategia "Systematic market structure trading strategy" (Critical Trading), del AFL de `docs/strategy.txt`.
+"""Estrategia "Systematic market structure trading strategy" (Critical Trading), del AFL de `docs/acciones_afl.txt`.
 
 Se ejecuta una vez al día antes de la apertura (cron a las 10:00 de Madrid), con barras hasta el cierre de ayer:
 

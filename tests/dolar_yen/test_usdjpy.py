@@ -5,9 +5,11 @@ from datetime import UTC, date, datetime, time, timedelta
 
 import pytest
 
+import runtime
 from brokers.ctrader import Bar, CTraderError, Deal, Position, Quote
 from dolar_yen import usdjpy
 from dolar_yen.usdjpy import Box, Night, State, at, make_box, night_of, risk_for, skip_reason, units_for
+from runtime import load_state, save_state
 
 NIGHT = date(2027, 1, 5)  # martes
 HIGH, LOW = 155.20, 155.00
@@ -69,8 +71,9 @@ class FakeBroker:
 
     def _exit(self, position, price):
         self.open.remove(position)
-        self.money += position.side * (price - position.entry) * position.units / (1.10 * price)
-        self.done.append(Deal(position.id, self.clock, -position.side, position.units, price, "", self.money))
+        gross = position.side * (price - position.entry) * position.units / (1.10 * price)
+        self.money += gross
+        self.done.append(Deal(position.id, self.clock, -position.side, position.units, price, "", self.money, gross))
         self.pending += 1
 
     def _maybe_fail(self, what):
@@ -287,10 +290,23 @@ def test_restart_with_an_open_position_keeps_its_box_and_closes_it(events):
 
 def test_restart_after_the_stop_records_the_trade(events):
     broker = FakeBroker([], now=ny(8))
-    broker.done = [Deal(1, ny(1), 1, 8000, 155.202, "155.200", None), Deal(1, ny(2), -1, 8000, 154.998, "", 990.0)]
+    broker.done = [Deal(1, ny(1), 1, 8000, 155.202, "155.200", None),
+                   Deal(1, ny(2), -1, 8000, 154.998, "", 990.0, -9.5, 0.1, -0.6)]
     broker.money = 990.0
     play(broker, State(night=NIGHT.isoformat(), done=False, high=HIGH, low=LOW, start_balance=1000.0))
     assert (trade(events)["how"], trade(events)["profit"]) == ("stop", -10.0)
+
+
+def test_losses_of_the_other_bots_are_not_its_own(events):
+    broker = FakeBroker([], now=ny(12))
+    broker.done = [Deal(9, ny(23, 1), 1, 5000, 154.0, "", 980.0, -20.0),  # cierre de otra noche
+                   Deal(1, ny(1), 1, 8000, 155.202, "155.200", None),
+                   Deal(2, ny(1), -1, 8000, 154.998, "155.000", None),  # entraron las dos órdenes
+                   Deal(2, ny(1), 1, 8000, 155.1, "", 996.0, -3.5, 0.0, -0.5),
+                   Deal(1, ny(12), -1, 8000, 155.4, "", 997.0, 9.0, 0.2, -0.7)]  # gotobi ha perdido 7,5 € a la vez
+    broker.money = 990.0
+    play(broker, State(night=NIGHT.isoformat(), done=False, high=HIGH, low=LOW, start_balance=1000.0))
+    assert (trade(events)["profit"], trade(events)["result_pct"]) == (4.5, 0.45)
 
 
 def test_trade_is_recorded_without_the_asked_price(events):
@@ -340,18 +356,65 @@ def test_leftover_from_another_night_is_closed(events):
 
 def test_state_survives_a_restart(tmp_path):
     path = tmp_path / "estado.json"
-    assert usdjpy.load_state(path) == State()
+    assert load_state(State, path) == State()
     state = State(night="2027-01-05", done=False, high=HIGH, results=[0.5])
-    usdjpy.save_state(state, path)
-    assert usdjpy.load_state(path) == state
+    save_state(state, path)
+    assert load_state(State, path) == state
 
 
 @pytest.mark.parametrize("now,state", [
     ("2027-01-06T22:30", State()), ("2027-01-06T04:00", State(night="2027-01-05", done=True))])
 def test_nothing_to_do_does_not_connect(tmp_path, monkeypatch, now, state):
     monkeypatch.setattr(usdjpy, "LOG_DIR", tmp_path)
-    usdjpy.save_state(state, tmp_path / "estado.json")
+    save_state(state, tmp_path / "estado.json")
     moment = datetime.fromisoformat(now).replace(tzinfo=UTC)
     monkeypatch.setattr(usdjpy, "datetime", type("Clock", (datetime,), {"now": staticmethod(lambda tz: moment)}))
     monkeypatch.setattr(usdjpy, "connect", lambda: pytest.fail("no debería conectar"))
     assert usdjpy.main([]) == 0
+
+
+@pytest.fixture
+def process(tmp_path, monkeypatch, events):
+    """`main` con reloj falso: conecta con lo que haya en `answers`, un error o un bróker."""
+    class Process:
+        now, answers, notices, connections = ny(22, 50), [], [], 0
+
+        def connect(self):
+            self.connections += 1
+            answer = self.answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return self, answer
+
+        def close(self):
+            pass
+
+        def sleep(self, seconds):
+            self.now += timedelta(seconds=seconds)
+
+    process = Process()
+    monkeypatch.setattr(usdjpy, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(usdjpy, "setup_logging", lambda *args: None)
+    monkeypatch.setattr(usdjpy, "connect", process.connect)
+    monkeypatch.setattr(runtime, "notify", process.notices.append)
+    monkeypatch.setattr(usdjpy.clock, "sleep", process.sleep)
+    monkeypatch.setattr(usdjpy, "datetime", type("Clock", (datetime,), {"now": staticmethod(lambda tz: process.now)}))
+    return process
+
+
+def test_a_rejection_is_retried_in_seconds_and_the_night_goes_on(process, events):
+    broker = FakeBroker([(ny(23, 1), 155.1), (ny(1), 155.21), (ny(11), 155.3)])
+    broker.quote = Quote(ny(11), 155.3, 155.304)
+    failed = FakeBroker([])
+    failed.balance = lambda: (_ for _ in ()).throw(CTraderError("SERVER_BUSY"))
+    process.answers = [CTraderError("SERVER_BUSY"), ConnectionError(), failed, broker]
+    assert usdjpy.main([]) == 0 and process.now == ny(22, 51)
+    assert trade(events)["side"] == 1 and not process.notices
+
+
+def test_a_rejection_that_persists_alerts_once_and_is_left_to_cron(process, events):
+    for _ in range(2):
+        process.answers = [CTraderError("NO")] * 15
+        assert usdjpy.main([]) == 1 and not process.answers
+    assert process.connections == 30 and len(process.notices) == 1 and "ha fallado" in process.notices[0]
+    assert events[-1][0] == "run.failed"

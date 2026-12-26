@@ -107,6 +107,7 @@ Each strategy has its own folder. `tests/` follows the same structure.
 | `src/brokers/` | cTrader client, and logging for the Interactive Brokers client |
 | `src/demo_guard.py` | The demo guard |
 | `src/events.py` | JSON-lines logging with secrets redacted |
+| `src/runtime.py` | Saved state, one-time alerts and single-process lock shared by the bots |
 | `src/usdjpy.py`, `src/rotacion.py`, `src/sp500.py`, `src/eurjpy.py`, `src/bot.py`, `src/backtest.py` | Launchers |
 
 ## Try it

@@ -5,10 +5,12 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from brokers.ctrader import Bar, CTraderError, Deal, Position, Quote
+import runtime
+from brokers.ctrader import Bar, CTraderError, Deal, NotReadyError, Position, Quote
 from cierres_debiles import sp500
-from cierres_debiles.sp500 import Day, NotReadyError, State, range_position, session_now, session_of, units_for
+from cierres_debiles.sp500 import Day, State, range_position, session_now, session_of, units_for
 from demo_guard import NotDemoAccountError
+from runtime import load_state, save_state
 
 SESSION = session_of(date(2027, 1, 6))  # miércoles
 assert SESSION is not None
@@ -315,7 +317,7 @@ def process(tmp_path, monkeypatch, events):
     monkeypatch.setattr(sp500, "LOG_DIR", tmp_path)
     monkeypatch.setattr(sp500, "setup_logging", lambda *args: None)
     monkeypatch.setattr(sp500, "connect", process.connect)
-    monkeypatch.setattr(sp500, "notify", process.notices.append)
+    monkeypatch.setattr(runtime, "notify", process.notices.append)
     monkeypatch.setattr(sp500.clock, "sleep", process.sleep)
     monkeypatch.setattr(sp500, "datetime", type("Clock", (datetime,), {"now": staticmethod(lambda tz: process.now)}))
     return process
@@ -356,7 +358,7 @@ def test_unexpected_failure_alerts_once(process, events):
 
 @pytest.mark.parametrize("last,missed", [("2027-01-05", False), ("2027-01-04", True), ("", False)])
 def test_missed_sessions_alert(process, events, last, missed):
-    sp500.save_state(State(day=last), process.path)
+    save_state(State(day=last), process.path)
     process.broker = FakeBroker(MIDDLE)
     assert sp500.main([]) == 0
     assert ("session.missed" in [name for name, _ in events]) == missed == bool(process.notices)
@@ -366,14 +368,14 @@ def test_missed_sessions_alert(process, events, last, missed):
     (SESSION.check, State(day="2027-01-06", done=True)), (SESSION.close, State()),
     (SESSION.start, State()), (utc("2027-01-18T20:55"), State())])
 def test_nothing_to_do_does_not_connect(process, now, state):
-    sp500.save_state(state, process.path)
+    save_state(state, process.path)
     process.now = now
     assert sp500.main([]) == 0 and process.connections == 0
 
 
 def test_state_survives_a_restart(tmp_path):
     path = tmp_path / "estado.json"
-    assert sp500.load_state(path) == State()
+    assert load_state(State, path) == State()
     state = State(day="2027-01-06", done=False, position=1, entry_asked=7610.6)
-    sp500.save_state(state, path)
-    assert sp500.load_state(path) == state
+    save_state(state, path)
+    assert load_state(State, path) == state

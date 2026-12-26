@@ -21,14 +21,11 @@ tampoco. Las otras pasadas son reintentos. El estado está en log/oro_bitcoin/es
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import logging
-import subprocess
-import sys
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import groupby
 from pathlib import Path
@@ -41,6 +38,7 @@ from ib_async import IB, Contract, ExecutionFilter, MarketOrder, OrderStatus
 from brokers.ib_observer import ObservedIB
 from demo_guard import NotDemoAccountError, assert_demo_endpoint, assert_session_is_demo
 from events import emit, emit_daily_summary, setup_logging
+from runtime import alert_once, load_state, save_state, single_process
 
 ROOT = Path(__file__).resolve().parents[2]
 LOG_DIR = ROOT / "log/oro_bitcoin"
@@ -352,43 +350,23 @@ async def session(ib: Any, state: State, save: Callable[[State], None], alert: C
         ib.disconnect()
 
 
-def load_state(path: Path) -> State:
-    return State(**json.loads(path.read_text())) if path.exists() else State()
-
-
-def save_state(state: State, path: Path) -> None:
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(asdict(state)))
-    temporary.replace(path)
-
-
-def notify(text: str) -> None:
-    subprocess.run([sys.executable, str(ROOT / "scripts/notify.py"), text], timeout=120, check=False)
-
-
 def main(argv: list[str]) -> int:
     path, now = LOG_DIR / "estado.json", datetime.now(UTC)
     if argv == ["--comprobar"]:
-        ok = asyncio.run(session(IB(), load_state(path), lambda _: None, print, now, preview=True))
+        ok = asyncio.run(session(IB(), load_state(State, path), lambda _: None, print, now, preview=True))
         return 0 if ok else 1
     if argv:
         print(__doc__)
         return 2
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    with (LOG_DIR / "bloqueo").open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with single_process(LOG_DIR) as free:
+        if not free:
             return 0  # la pasada anterior sigue en marcha
-        state, today = load_state(path), now.date().isoformat()
+        state, today = load_state(State, path), now.date().isoformat()
         if now.weekday() > 4 or now.time() < EXECUTION_UTC or state.day == today:
             return 0
 
         def alert(text: str) -> None:
-            if state.alerted != f"{today} {text}":  # un aviso por día y motivo, aunque se reintente
-                state.alerted = f"{today} {text}"
-                save_state(state, path)
-                notify(text)
+            alert_once(state, path, today, text)
 
         setup_logging(LOG_DIR, LOG_DAYS)
         emit("run.started")

@@ -17,24 +17,21 @@ su etiqueta; log/sp500/estado.json solo guarda si el día está hecho y los dato
 
 from __future__ import annotations
 
-import fcntl
-import json
 import logging
-import subprocess
-import sys
 import time as clock
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
 from brokers import ctrader
-from brokers.ctrader import Bar, CTraderError, Deal, Position, Quote
+from brokers.ctrader import Bar, Deal, NotReadyError, Position, Quote
 from cierres_debiles.calendario import OPEN, close_of, previous_session
 from demo_guard import NotDemoAccountError
 from events import emit, setup_logging
+from runtime import alert_once, load_state, save_state, single_process
 
 ROOT = Path(__file__).resolve().parents[2]
 LOG_DIR = ROOT / "log/sp500"
@@ -68,10 +65,6 @@ class Broker(Protocol):
     def market_order(self, side: int, units: int, price: float, stop: float | None) -> None: ...
     def close_position(self, position: Position) -> None: ...
     def deals(self, since: datetime) -> list[Deal]: ...
-
-
-class NotReadyError(RuntimeError):
-    """Falta algo para decidir u operar. Se reintenta hasta el cierre."""
 
 
 @dataclass
@@ -271,28 +264,8 @@ class Day:
         state.entry_asked = state.entry_price = state.entry_mid = state.entry_balance = state.entry_eurusd = None
 
 
-def load_state(path: Path) -> State:
-    return State(**json.loads(path.read_text())) if path.exists() else State()
-
-
-def save_state(state: State, path: Path) -> None:
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(asdict(state)))
-    temporary.replace(path)
-
-
-def notify(text: str) -> None:
-    subprocess.run([sys.executable, str(ROOT / "scripts/notify.py"), text], timeout=120, check=False)
-
-
 def connect() -> tuple[ctrader.Connection, ctrader.Broker]:
-    credentials = ctrader.load_credentials()
-    connection = ctrader.Connection()
-    try:
-        return connection, ctrader.Broker(SYMBOL, LABEL, connection, credentials, unit=1)
-    except BaseException:
-        connection.close()
-        raise
+    return ctrader.open_broker(SYMBOL, LABEL, unit=1)
 
 
 def check() -> int:
@@ -324,10 +297,7 @@ def check() -> int:
 
 def run_day(session: Session, state: State, state_path: Path) -> int:
     def alert(text: str) -> None:
-        if state.alerted != f"{session.day} {text}":  # se reintenta varias veces: un aviso por día y motivo
-            state.alerted = f"{session.day} {text}"
-            save_state(state, state_path)
-            notify(text)
+        alert_once(state, state_path, session.day.isoformat(), text)
 
     if state.day != session.day.isoformat():
         if state.day and state.day < previous_session(session.day).isoformat():
@@ -347,8 +317,8 @@ def run_day(session: Session, state: State, state_path: Path) -> int:
             emit("guard.refused", level=logging.CRITICAL, reason=str(exc))
             alert("S&P 500: cTrader no confirma que la cuenta sea demo, así que no opero.")
             return 78
-        except (CTraderError, NotReadyError, *ctrader.CONNECTION_ERRORS) as exc:
-            problem = str(exc) if isinstance(exc, CTraderError | NotReadyError) else type(exc).__name__
+        except ctrader.RETRYABLE as exc:
+            problem = ctrader.reason(exc)
             emit("run.retry", level=logging.WARNING, reason=problem)
             clock.sleep(RETRY_S)
         finally:
@@ -365,14 +335,11 @@ def main(argv: list[str]) -> int:
     if argv:
         print(__doc__)
         return 2
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
     state_path = LOG_DIR / "estado.json"
-    with (LOG_DIR / "bloqueo").open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return 0  # ya la lleva otro proceso
-        session, state = session_now(datetime.now(UTC)), load_state(state_path)
+    with single_process(LOG_DIR) as free:
+        if not free:
+            return 0
+        session, state = session_now(datetime.now(UTC)), load_state(State, state_path)
         if session is None or (state.day == session.day.isoformat() and state.done):
             return 0
         setup_logging(LOG_DIR, LOG_DAYS)
@@ -380,9 +347,6 @@ def main(argv: list[str]) -> int:
             return run_day(session, state, state_path)
         except Exception as exc:
             emit("run.failed", level=logging.ERROR, exc_info=True, reason=type(exc).__name__)
-            text = f"S&P 500: el bot ha fallado ({type(exc).__name__}). Revísalo antes del cierre."
-            if state.alerted != f"{session.day} {text}":
-                state.alerted = f"{session.day} {text}"
-                save_state(state, state_path)
-                notify(text)
+            alert_once(state, state_path, session.day.isoformat(),
+                       f"S&P 500: el bot ha fallado ({type(exc).__name__}). Revísalo antes del cierre.")
             return 1

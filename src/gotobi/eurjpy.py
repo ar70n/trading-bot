@@ -18,23 +18,20 @@ guarda el servidor. Lo demás está en log/eurjpy/estado.json.
 
 from __future__ import annotations
 
-import fcntl
-import json
 import logging
-import subprocess
-import sys
 import time as clock
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Literal, Protocol
 
 from brokers import ctrader
-from brokers.ctrader import CTraderError, Deal, Position, Quote
+from brokers.ctrader import CTraderError, Deal, NotReadyError, Position, Quote
 from demo_guard import NotDemoAccountError
 from events import emit, setup_logging
 from gotobi.calendario import is_traded, next_traded, previous_traded
+from runtime import alert_once, load_state, save_state, single_process
 
 ROOT = Path(__file__).resolve().parents[2]
 LOG_DIR = ROOT / "log/eurjpy"
@@ -72,10 +69,6 @@ class Broker(Protocol):
     def set_stop(self, position: Position, stop: float) -> None: ...
     def close_position(self, position: Position) -> None: ...
     def deals(self, since: datetime) -> list[Deal]: ...
-
-
-class NotReadyError(RuntimeError):
-    """Falta algo para operar. Se reintenta mientras quede tiempo."""
 
 
 @dataclass
@@ -296,36 +289,8 @@ class Trade:
              result_pct=round(profit / before * 100, 4), capital=state.capital, balance=exits[-1].balance)
 
 
-def load_state(path: Path) -> State:
-    return State(**json.loads(path.read_text())) if path.exists() else State()
-
-
-def save_state(state: State, path: Path) -> None:
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(asdict(state)))
-    temporary.replace(path)
-
-
-def notify(text: str) -> None:
-    subprocess.run([sys.executable, str(ROOT / "scripts/notify.py"), text], timeout=120, check=False)
-
-
-def alert_once(text: str, state: State, state_path: Path) -> None:
-    """Se reintenta varias veces: un aviso por gotobi y motivo."""
-    if state.alerted != f"{state.day} {text}":
-        state.alerted = f"{state.day} {text}"
-        save_state(state, state_path)
-        notify(text)
-
-
 def connect() -> tuple[ctrader.Connection, ctrader.Broker]:
-    credentials = ctrader.load_credentials()
-    connection = ctrader.Connection()
-    try:
-        return connection, ctrader.Broker(SYMBOL, LABEL, connection, credentials)
-    except BaseException:
-        connection.close()
-        raise
+    return ctrader.open_broker(SYMBOL, LABEL)
 
 
 def check() -> int:
@@ -333,7 +298,7 @@ def check() -> int:
     connection, broker = connect()
     try:
         broker.wait(broker.now() + timedelta(seconds=5))
-        capital, quote = load_state(LOG_DIR / "estado.json").capital, broker.quote
+        capital, quote = load_state(State, LOG_DIR / "estado.json").capital, broker.quote
         print(f"Cuenta demo confirmada. Saldo: {broker.balance():.2f}. Capital de gotobi: {capital:.2f}")
         print(f"Precio: {quote}")
         print(f"Escalón {broker.step} €, mínimo {broker.minimum} €, cambio de divisa {broker.conversion_fee_pct} %")
@@ -363,14 +328,15 @@ def run_task(task: Task, day: date, state: State, state_path: Path) -> int:
         try:
             connection, broker = connect()
             Trade(broker, day, state, lambda s: save_state(s, state_path),
-                  lambda text: alert_once(text, state, state_path)).run(task)
+                  lambda text: alert_once(state, state_path, state.day, text)).run(task)
             return 0
         except NotDemoAccountError as exc:
             emit("guard.refused", level=logging.CRITICAL, reason=str(exc))
-            alert_once("Gotobi: cTrader no confirma que la cuenta sea demo, así que no opero.", state, state_path)
+            alert_once(state, state_path, state.day,
+                       "Gotobi: cTrader no confirma que la cuenta sea demo, así que no opero.")
             return 78
-        except (CTraderError, NotReadyError, *ctrader.CONNECTION_ERRORS) as exc:
-            problem = str(exc) if isinstance(exc, CTraderError | NotReadyError) else type(exc).__name__
+        except ctrader.RETRYABLE as exc:
+            problem = ctrader.reason(exc)
             emit("run.retry", level=logging.WARNING, task=task, reason=problem)
             clock.sleep(RETRY_S)
         finally:
@@ -379,7 +345,7 @@ def run_task(task: Task, day: date, state: State, state_path: Path) -> int:
     emit("run.interrupted", level=logging.ERROR, task=task, day=state.day, reason=problem)
     text = (f"Gotobi: la compra de hoy no se ha completado ({problem})." if task == "enter" else
             f"Gotobi: no consigo vender ({problem}). La posición conserva su stop y lo reintento cada 10 minutos.")
-    alert_once(text, state, state_path)
+    alert_once(state, state_path, state.day, text)
     return 1
 
 
@@ -389,14 +355,11 @@ def main(argv: list[str]) -> int:
     if argv:
         print(__doc__)
         return 2
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
     state_path = LOG_DIR / "estado.json"
-    with (LOG_DIR / "bloqueo").open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return 0  # ya lo lleva otro proceso
-        now, state = datetime.now(UTC), load_state(state_path)
+    with single_process(LOG_DIR) as free:
+        if not free:
+            return 0
+        now, state = datetime.now(UTC), load_state(State, state_path)
         task, due = task_now(now, state), last_due(now).isoformat()
         missed = bool(state.day) and not state.open and state.day < due
         if task is None and not missed:
@@ -405,7 +368,8 @@ def main(argv: list[str]) -> int:
         if missed:
             emit("gotobi.missed", level=logging.WARNING, last=state.day, missed=due)
             state.day, state.entered = due, True
-            alert_once(f"Gotobi: no estaba en marcha para comprar el gotobi del {due}.", state, state_path)
+            alert_once(state, state_path, state.day,
+                       f"Gotobi: no estaba en marcha para comprar el gotobi del {due}.")
             save_state(state, state_path)
         if task is None:
             return 0
@@ -413,6 +377,6 @@ def main(argv: list[str]) -> int:
             return run_task(*task, state, state_path)
         except Exception as exc:
             emit("run.failed", level=logging.ERROR, exc_info=True, task=task[0], reason=type(exc).__name__)
-            alert_once(f"Gotobi: el bot ha fallado ({type(exc).__name__}). Lo reintento en 10 minutos.", state,
-                       state_path)
+            alert_once(state, state_path, state.day,
+                       f"Gotobi: el bot ha fallado ({type(exc).__name__}). Lo reintento en 10 minutos.")
             return 1

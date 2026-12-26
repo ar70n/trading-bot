@@ -5,10 +5,12 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from brokers.ctrader import CTraderError, Deal, Position, Quote
+import runtime
+from brokers.ctrader import CTraderError, Deal, NotReadyError, Position, Quote
 from demo_guard import NotDemoAccountError
 from gotobi import eurjpy
-from gotobi.eurjpy import NotReadyError, State, Trade, entry_time, exit_time, last_due, task_now, units_for
+from gotobi.eurjpy import State, Trade, entry_time, exit_time, last_due, task_now, units_for
+from runtime import load_state, save_state
 
 DAY = date(2027, 1, 5)  # martes
 ENTRY, EXIT = entry_time(DAY), exit_time(DAY)
@@ -365,7 +367,7 @@ def process(tmp_path, monkeypatch, events):
     monkeypatch.setattr(eurjpy, "LOG_DIR", tmp_path)
     monkeypatch.setattr(eurjpy, "setup_logging", lambda *args: None)
     monkeypatch.setattr(eurjpy, "connect", process.connect)
-    monkeypatch.setattr(eurjpy, "notify", process.notices.append)
+    monkeypatch.setattr(runtime, "notify", process.notices.append)
     monkeypatch.setattr(eurjpy.clock, "sleep", process.sleep)
     monkeypatch.setattr(eurjpy, "datetime", type("Clock", (datetime,), {"now": staticmethod(lambda tz: process.now)}))
     return process
@@ -393,7 +395,7 @@ def test_entry_gives_up_at_the_limit_and_alerts_once(process, events):
 
 
 def test_exit_is_retried_by_the_next_run_and_alerts_once(process, events):
-    eurjpy.save_state(holding(), process.path)
+    save_state(holding(), process.path)
     for minutes in (-5, 10, 20):
         process.now, process.errors = EXIT + timedelta(minutes=minutes), [ConnectionError() for _ in range(100)]
         assert eurjpy.main([]) == 1 and process.state()["open"]
@@ -416,7 +418,7 @@ def test_unexpected_failure_alerts_once(process, events):
 
 
 def test_missed_gotobi_alerts_once(process, events):
-    eurjpy.save_state(State(day="2026-12-30"), process.path)
+    save_state(State(day="2026-12-30"), process.path)
     process.now = ENTRY + timedelta(hours=1)
     assert eurjpy.main([]) == 0 and eurjpy.main([]) == 0
     assert only(events, "gotobi.missed")["missed"] == "2027-01-05"
@@ -431,6 +433,6 @@ def test_nothing_to_do_does_not_connect(process):
 
 def test_state_survives_a_restart(tmp_path):
     path = tmp_path / "estado.json"
-    assert eurjpy.load_state(path) == State()
-    eurjpy.save_state(holding(capital=1012.34), path)
-    assert eurjpy.load_state(path) == holding(capital=1012.34)
+    assert load_state(State, path) == State()
+    save_state(holding(capital=1012.34), path)
+    assert load_state(State, path) == holding(capital=1012.34)

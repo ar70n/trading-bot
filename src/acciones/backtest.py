@@ -55,7 +55,7 @@ from acciones import strategy
 if TYPE_CHECKING:
     from acciones.strategy_api import Strategy
 
-INITIAL_EQUITY = 10_000.0  # igual que InitialEquity en docs/strategy.txt
+INITIAL_EQUITY = 10_000.0  # igual que InitialEquity en docs/acciones_afl.txt
 TIMEZONE = "US/Eastern"
 DURATION_SESSIONS = {"Y": 252, "M": 21, "W": 5, "D": 1}
 

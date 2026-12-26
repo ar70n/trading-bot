@@ -52,6 +52,10 @@ class CTraderError(RuntimeError):
         self.code = code
 
 
+class NotReadyError(RuntimeError):
+    """Falta algo para operar. Se reintenta mientras quede tiempo."""
+
+
 @dataclass(frozen=True)
 class Quote:
     time: datetime
@@ -328,4 +332,19 @@ class Broker:
         return sorted(found, key=lambda deal: deal.time)
 
 
-CONNECTION_ERRORS = (OSError, WebSocketException)
+def open_broker(symbol: str, label: str, unit: int = CENTS) -> tuple[Connection, Broker]:
+    credentials = load_credentials()
+    connection = Connection()
+    try:
+        return connection, Broker(symbol, label, connection, credentials, unit)
+    except BaseException:
+        connection.close()
+        raise
+
+
+# Lo que un bot reintenta: el servidor rechaza una petición, falta algo para operar o se corta la conexión.
+RETRYABLE = (CTraderError, NotReadyError, OSError, WebSocketException)
+
+
+def reason(exc: BaseException) -> str:
+    return str(exc) if isinstance(exc, CTraderError | NotReadyError) else type(exc).__name__

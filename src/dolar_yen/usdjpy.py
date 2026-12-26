@@ -19,14 +19,10 @@ el siguiente la retoma: las órdenes y el stop están en el servidor, y lo demá
 
 from __future__ import annotations
 
-import fcntl
-import json
 import logging
-import subprocess
-import sys
 import time as clock
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from statistics import median
@@ -37,6 +33,7 @@ from brokers import ctrader
 from brokers.ctrader import Bar, CTraderError, Deal, Position, Quote
 from demo_guard import NotDemoAccountError
 from events import emit, setup_logging
+from runtime import alert_once, load_state, save_state, single_process
 
 ROOT = Path(__file__).resolve().parents[2]
 LOG_DIR = ROOT / "log/usdjpy"
@@ -58,6 +55,7 @@ BRAKE_TRADES, BRAKE_R = 20, -4.0
 MAX_LEVERAGE = 30
 BAR_DELAY = timedelta(seconds=2)  # lo que tarda en estar la última vela de la caja
 RETRY_S = 20
+MAX_REJECTIONS = 15  # rechazos del servidor antes de dejarlo para el proceso siguiente de cron
 
 
 class Broker(Protocol):
@@ -349,7 +347,10 @@ class Night:
                 self._close(first)
 
     def _record(self, box: Box) -> None:
-        """La operación, con el precio pedido y el ejecutado de cada orden, según las ejecuciones del servidor."""
+        """La operación, con el precio pedido y el ejecutado de cada orden, según las ejecuciones del servidor.
+
+        El resultado sale de los cierres de esta noche, no del saldo: también lo mueven los otros bots de la cuenta.
+        """
         deals = self.broker.deals(self.box_end)
         entries = [d for d in deals if d.balance is None]
         if not entries:
@@ -367,40 +368,23 @@ class Night:
         asked_in = float(entry.comment) if entry.comment else None  # el precio pedido viaja en la propia orden
         asked_out = self.state.close_price if by_time else stop
         result = entry.side * (exit_price - entry.price) / abs(entry.price - stop)
-        balance = deals[-1].balance if deals[-1].balance is not None else self.broker.balance()
-        start = self.state.start_balance or balance
+        opened = {d.position for d in entries}  # si entraron las dos órdenes, cuentan los dos cierres
+        closings = [d for d in deals if d.balance is not None and d.position in opened]
+        gross, swap, commission = (sum(getattr(d, key) for d in closings) for key in ("gross", "swap", "commission"))
+        profit, balance = gross + swap + commission, closings[-1].balance
+        start = self.state.start_balance or self.broker.balance() - profit
         self.state.results = [*self.state.results, round(result, 4)][-BRAKE_TRADES:]
         emit("trade.closed", night=self.state.night, side=entry.side, units=units, how="hora" if by_time else "stop",
              entry_asked=asked_in, entry_price=entry.price, entry_time=entry.time.isoformat(),
              entry_slippage_pips=round(entry.side * (entry.price - asked_in) / PIP, 2) if asked_in else None,
              exit_asked=asked_out, exit_price=round(exit_price, 5), exit_time=exits[-1].time.isoformat(),
              exit_slippage_pips=round(entry.side * (asked_out - exit_price) / PIP, 2) if asked_out else None,
-             r=round(result, 4), profit=round(balance - start, 2), result_pct=round((balance / start - 1) * 100, 4),
-             balance=balance)
-
-
-def load_state(path: Path) -> State:
-    return State(**json.loads(path.read_text())) if path.exists() else State()
-
-
-def save_state(state: State, path: Path) -> None:
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(asdict(state)))
-    temporary.replace(path)
-
-
-def notify(text: str) -> None:
-    subprocess.run([sys.executable, str(ROOT / "scripts/notify.py"), text], timeout=120, check=False)
+             r=round(result, 4), gross=round(gross, 2), swap=round(swap, 2), commission=round(commission, 2),
+             profit=round(profit, 2), result_pct=round(profit / start * 100, 4), start_balance=start, balance=balance)
 
 
 def connect() -> tuple[ctrader.Connection, ctrader.Broker]:
-    credentials = ctrader.load_credentials()
-    connection = ctrader.Connection()
-    try:
-        return connection, ctrader.Broker("USDJPY", LABEL, connection, credentials)
-    except BaseException:
-        connection.close()
-        raise
+    return ctrader.open_broker("USDJPY", LABEL)
 
 
 def check() -> int:
@@ -422,13 +406,10 @@ def check() -> int:
 
 def run_night(night: date, state: State, state_path: Path) -> int:
     def alert(text: str) -> None:
-        if state.alerted != f"{night} {text}":  # cron reintenta cada 10 minutos: un aviso por noche y motivo
-            state.alerted = f"{night} {text}"
-            save_state(state, state_path)
-            notify(text)
+        alert_once(state, state_path, night.isoformat(), text)
 
     emit("run.started", night=night.isoformat())
-    failures = 0
+    failures = rejections = 0
     while night_of(datetime.now(UTC)) == night:
         connection = None
         try:
@@ -440,9 +421,15 @@ def run_night(night: date, state: State, state_path: Path) -> int:
             emit("guard.refused", level=logging.CRITICAL, reason=str(exc))
             alert("Dólar/yen: cTrader no confirma que la cuenta sea demo, así que no opero.")
             return 78
-        except ctrader.CONNECTION_ERRORS as exc:
+        except CTraderError as exc:
+            rejections += 1
+            emit("run.retry", level=logging.WARNING, reason=ctrader.reason(exc), attempt=rejections)
+            if rejections == MAX_REJECTIONS:
+                raise  # `main` avisa, y cron lo vuelve a intentar
+            clock.sleep(RETRY_S)
+        except ctrader.RETRYABLE as exc:
             failures += 1
-            emit("connection.lost", level=logging.WARNING, reason=type(exc).__name__, attempt=failures)
+            emit("connection.lost", level=logging.WARNING, reason=ctrader.reason(exc), attempt=failures)
             if failures == 15:
                 alert("Dólar/yen: llevo un rato sin poder conectar con cTrader. Sigo intentándolo.")
             clock.sleep(RETRY_S)
@@ -459,14 +446,11 @@ def main(argv: list[str]) -> int:
     if argv:
         print(__doc__)
         return 2
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
     state_path = LOG_DIR / "estado.json"
-    with (LOG_DIR / "bloqueo").open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return 0  # la noche ya la lleva otro proceso
-        night, state = night_of(datetime.now(UTC)), load_state(state_path)
+    with single_process(LOG_DIR) as free:
+        if not free:
+            return 0
+        night, state = night_of(datetime.now(UTC)), load_state(State, state_path)
         if night is None or (state.night == night.isoformat() and state.done):
             return 0
         setup_logging(LOG_DIR, LOG_DAYS)
@@ -474,9 +458,6 @@ def main(argv: list[str]) -> int:
             return run_night(night, state, state_path)
         except Exception as exc:
             emit("run.failed", level=logging.ERROR, exc_info=True, reason=type(exc).__name__)
-            text = f"Dólar/yen: el bot ha fallado ({type(exc).__name__}). Lo reintento en 10 minutos."
-            if state.alerted != f"{night} {text}":
-                state.alerted = f"{night} {text}"
-                save_state(state, state_path)
-                notify(text)
+            alert_once(state, state_path, night.isoformat(),
+                       f"Dólar/yen: el bot ha fallado ({type(exc).__name__}). Lo reintento en 10 minutos.")
             return 1
