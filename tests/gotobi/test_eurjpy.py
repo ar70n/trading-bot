@@ -224,6 +224,13 @@ def test_restart_after_buying_does_not_buy_again(events):
     assert [order[0] for order in broker.sent] == ["buy"] and state == holding()
 
 
+def test_purchase_dated_by_a_slow_broker_clock_is_found(events):
+    broker = FakeBroker(ENTRY + timedelta(minutes=2), held=True)
+    broker.done = [Deal(2, ENTRY - timedelta(seconds=5), 1, 3000, FILL, "", None)]
+    play(broker, "enter", pending(open=True, entry_asked=ASK))
+    assert not broker.sent
+
+
 def test_unconfirmed_purchase_is_an_error(events):
     broker, state = FakeBroker(), pending()
     broker.lost_fill = True
